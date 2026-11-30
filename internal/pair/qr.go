@@ -1,63 +1,51 @@
 package pair
 
 import (
+	"bytes"
+	"errors"
 	"strings"
 
-	qrcode "github.com/skip2/go-qrcode"
+	"github.com/mdp/qrterminal/v4"
 )
 
-// RenderTerminalQR renders content as a compact UTF-8 half-block QR code.
-// When ansi is true, it forces black modules on a white background per line
-// so scanners work reliably on both dark and light terminal themes.
+const maxQRContentBytes = 2048
+
+// RenderTerminalQR renders content as a compact UTF-8 half-block QR code using qrterminal.
+// When ansi is true, it forces bright-white foreground on black background per line so
+// qrterminal's inverse half-block modules stay high-contrast on both light and dark themes.
 func RenderTerminalQR(content string, ansi bool) (string, error) {
-	qr, err := qrcode.New(content, qrcode.Medium)
-	if err != nil {
-		return "", err
+	if strings.TrimSpace(content) == "" {
+		return "", errors.New("qr content is empty")
 	}
-	qr.DisableBorder = true
-	raw := qr.Bitmap()
-	if len(raw) == 0 {
-		return "", nil
+	if len(content) > maxQRContentBytes {
+		return "", errors.New("qr content exceeds maximum length")
 	}
 
-	const quiet = 2
-	origH := len(raw)
-	origW := len(raw[0])
-	height := origH + quiet*2
-	width := origW + quiet*2
-
-	at := func(r, c int) bool {
-		rr := r - quiet
-		cc := c - quiet
-		if rr < 0 || rr >= origH || cc < 0 || cc >= origW {
-			return false
-		}
-		return raw[rr][cc]
+	var raw bytes.Buffer
+	qrterminal.GenerateWithConfig(content, qrterminal.Config{
+		Level:          qrterminal.M,
+		Writer:         &raw,
+		HalfBlocks:     true,
+		BlackChar:      qrterminal.BLACK_BLACK,
+		WhiteChar:      qrterminal.WHITE_WHITE,
+		BlackWhiteChar: qrterminal.BLACK_WHITE,
+		WhiteBlackChar: qrterminal.WHITE_BLACK,
+		QuietZone:      2,
+	})
+	rendered := raw.String()
+	if !ansi {
+		return rendered, nil
 	}
 
-	var b strings.Builder
-	for r := 0; r < height; r += 2 {
-		if ansi {
-			b.WriteString("\x1b[30;47m")
+	lines := strings.Split(strings.TrimSuffix(rendered, "\n"), "\n")
+	var out strings.Builder
+	for _, line := range lines {
+		if line == "" {
+			continue
 		}
-		for c := 0; c < width; c++ {
-			top := at(r, c)
-			bottom := r+1 < height && at(r+1, c)
-			switch {
-			case top && bottom:
-				b.WriteRune('█')
-			case top && !bottom:
-				b.WriteRune('▀')
-			case !top && bottom:
-				b.WriteRune('▄')
-			default:
-				b.WriteByte(' ')
-			}
-		}
-		if ansi {
-			b.WriteString("\x1b[0m")
-		}
-		b.WriteByte('\n')
+		out.WriteString("\x1b[97;40m")
+		out.WriteString(line)
+		out.WriteString("\x1b[0m\n")
 	}
-	return b.String(), nil
+	return out.String(), nil
 }

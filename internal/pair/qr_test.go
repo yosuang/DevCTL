@@ -27,7 +27,14 @@ func TestRenderTerminalQR(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RenderTerminalQR ansi: %v", err)
 	}
-	if !strings.Contains(ansi, "\x1b[30;47m") || !strings.Contains(ansi, "\x1b[0m") {
-		t.Fatal("ansi QR missing explicit black-on-white color escapes")
+	if !strings.Contains(ansi, "\x1b[97;40m") || !strings.Contains(ansi, "\x1b[0m") {
+		t.Fatal("ansi QR missing explicit color escapes")
+	}
+
+	if _, err := RenderTerminalQR("   ", false); err == nil {
+		t.Fatal("expected error for empty QR content")
+	}
+	if _, err := RenderTerminalQR(strings.Repeat("a", maxQRContentBytes+1), false); err == nil {
+		t.Fatal("expected error for oversized QR content")
 	}
 }
