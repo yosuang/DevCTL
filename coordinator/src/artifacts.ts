@@ -468,7 +468,7 @@ async function handleArtifactDetailList(method: string, name: string, bucket: R2
 }
 
 function fileHeaders(obj: R2Object, filename: string, contentLength: number, contentRange?: string): Headers {
-  const headers = baseHeaders("public, max-age=3600");
+  const headers = baseHeaders("public, max-age=31536000, immutable");
   headers.set("content-type", obj.httpMetadata?.contentType ?? "application/octet-stream");
   headers.set("content-length", String(contentLength));
   headers.set("etag", obj.httpEtag);
@@ -482,7 +482,7 @@ function fileHeaders(obj: R2Object, filename: string, contentLength: number, con
 }
 
 function notModifiedResponse(httpEtag: string): Response {
-  const headers = baseHeaders("public, max-age=3600");
+  const headers = baseHeaders("public, max-age=31536000, immutable");
   headers.set("etag", httpEtag);
   return new Response(null, { status: 304, headers });
 }

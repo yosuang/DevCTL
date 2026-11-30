@@ -21,7 +21,7 @@ func TestParseOrigin(t *testing.T) {
 		in   string
 		want string
 	}{
-		{"https://devctl-coordinator.yosuang.workers.dev/", "https://devctl-coordinator.yosuang.workers.dev"},
+		{"https://devctl.yujian.dev/", "https://devctl.yujian.dev"},
 		{"https://Example.COM:443", "https://example.com"},
 		{"https://example.com:8443/", "https://example.com:8443"},
 		{"http://127.0.0.1:8787", "http://127.0.0.1:8787"},

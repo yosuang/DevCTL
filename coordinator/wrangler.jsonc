@@ -4,10 +4,19 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-11-13",
   "upload_source_maps": true,
+  "routes": [
+    { "pattern": "devctl.yujian.dev", "custom_domain": true }
+  ],
   "observability": {
     "enabled": true,
+    "redact_query_string": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
     "traces": {
-      "enabled": true
+      "enabled": true,
+      "head_sampling_rate": 0.1
     }
   },
   "assets": {

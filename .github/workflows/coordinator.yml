@@ -37,3 +37,7 @@ jobs:
         run: npm run typecheck
       - name: Test
         run: npm test
+      - name: Validate manifests
+        run: npm run manifests:generate
+      - name: Dry-run deploy
+        run: npx wrangler deploy --dry-run
