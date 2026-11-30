@@ -39,7 +39,8 @@ func NewCmdRoot() (*cobra.Command, error) {
 	cmd.SetHelpCommandGroupID("hidden")
 	cmd.SetCompletionCommandGroupID("hidden")
 	cmd.AddGroup(&cobra.Group{ID: "pair", Title: "Pairing:"})
-	cmd.AddCommand(newPairCmd(), newProxyCmd())
+	cmd.AddGroup(&cobra.Group{ID: "tools", Title: "Tools:"})
+	cmd.AddCommand(newPairCmd(), newProxyCmd(), newInstallCmd(), newUpdateCmd())
 
 	cfg.AddFlags(cmd.PersistentFlags())
 

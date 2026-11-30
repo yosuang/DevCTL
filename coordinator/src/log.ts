@@ -1,6 +1,6 @@
 import { isServerError, protocol, type ServerError } from "./protocol";
 
-const routes = new Set<string>([...Object.keys(protocol.routes), "unknown"]);
+const routes = new Set<string>([...Object.keys(protocol.routes), "artifacts", "unknown"]);
 const lines: string[] = [];
 
 export interface LogFields {
@@ -31,6 +31,9 @@ export function clearLogs(): void {
 }
 
 export function routeName(pathname: string): string {
+  if (pathname === "/artifacts" || pathname.startsWith("/artifacts/")) {
+    return "artifacts";
+  }
   for (const [name, path] of Object.entries(protocol.routes)) {
     if (path === pathname) return name;
   }
