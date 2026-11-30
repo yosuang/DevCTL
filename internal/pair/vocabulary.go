@@ -1,4 +1,4 @@
-// Package pair seals the pairing envelope and stores a taken-over copy on this computer.
+// Package pair seals and acquires temporary configuration payloads via the coordinator.
 // The wire vocabulary is the embedded protocol/v1.json file.
 package pair
 
@@ -12,14 +12,10 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
-
-	"golang.org/x/crypto/argon2"
 )
 
 // protocolVersion is the pairing vocabulary version compiled into this package.
-// v1.json is the source of the value. script/build.go rebuilds when a non-test
-// Go file changes, so a vocabulary edit has to touch this constant. Tests fail
-// when the constant and v1.json disagree.
+// v1.json is the source of the value. Tests fail when the constant and v1.json disagree.
 const protocolVersion = 1
 
 // vocabularyJSON is the pairing vocabulary embedded in the binary.
@@ -29,31 +25,26 @@ var vocabularyJSON []byte
 
 type vocabularyFile struct {
 	Version        int      `json:"version"`
-	States         []string `json:"states"`
+	SessionStates  []string `json:"session_states"`
 	TerminalStates []string `json:"terminal_states"`
 	Errors         struct {
 		Server []string `json:"server"`
 		Local  []string `json:"local"`
 	} `json:"errors"`
 	Limits struct {
+		SessionTTLMs     int `json:"session_ttl_ms"`
 		EnvelopeMaxBytes int `json:"envelope_max_bytes"`
+		RequestMaxBytes  int `json:"request_max_bytes"`
+		WaitTimeoutMs    int `json:"wait_timeout_ms"`
 	} `json:"limits"`
-	URISchemes              []string       `json:"uri_schemes"`
-	PassphraseMinCodepoints int            `json:"passphrase_min_codepoints"`
-	Envelope                envelopeParams `json:"envelope"`
+	Envelope envelopeParams `json:"envelope"`
 }
 
 type envelopeParams struct {
 	Name       string   `json:"name"`
-	KDF        string   `json:"kdf"`
-	KDFVersion string   `json:"kdf_version"`
-	M          uint32   `json:"m"`
-	T          uint32   `json:"t"`
-	P          uint32   `json:"p"`
-	SaltBytes  int      `json:"salt_bytes"`
-	KeyBytes   int      `json:"key_bytes"`
 	AEAD       string   `json:"aead"`
 	Encoding   string   `json:"encoding"`
+	KeyBytes   int      `json:"key_bytes"`
 	NonceBytes int      `json:"nonce_bytes"`
 	TagBytes   int      `json:"tag_bytes"`
 	Fields     []string `json:"fields"`
@@ -66,8 +57,7 @@ type aadKind int
 const (
 	aadASCII aadKind = iota
 	aadZero
-	aadTicket
-	aadSalt
+	aadSessionHash
 )
 
 type aadPart struct {
@@ -77,8 +67,8 @@ type aadPart struct {
 }
 
 type aadLayout struct {
-	parts         []aadPart
-	ticketHashLen int
+	parts          []aadPart
+	sessionHashLen int
 }
 
 type codeError struct {
@@ -128,34 +118,19 @@ func loadVocabulary(raw []byte) (vocabularyFile, *base64.Encoding, aadLayout, er
 	if file.Version != protocolVersion {
 		return vocabularyFile{}, nil, aadLayout{}, fmt.Errorf("protocol version %d does not match v1.json version %d", protocolVersion, file.Version)
 	}
-	if err := requireCode(file.Errors.Server, "bad_request"); err != nil {
-		return vocabularyFile{}, nil, aadLayout{}, err
+	for _, code := range []string{"bad_request", "unauthorized", "forbidden", "unsupported_version", "too_large", "consumed", "expired", "conflict"} {
+		if err := requireCode(file.Errors.Server, code); err != nil {
+			return vocabularyFile{}, nil, aadLayout{}, err
+		}
 	}
-	if err := requireCode(file.Errors.Server, "unsupported_version"); err != nil {
-		return vocabularyFile{}, nil, aadLayout{}, err
-	}
-	if err := requireCode(file.Errors.Server, "too_large"); err != nil {
-		return vocabularyFile{}, nil, aadLayout{}, err
-	}
-	if err := requireCode(file.Errors.Local, "passphrase_rejected"); err != nil {
-		return vocabularyFile{}, nil, aadLayout{}, err
-	}
-	if err := requireCode(file.Errors.Local, "uri_invalid"); err != nil {
-		return vocabularyFile{}, nil, aadLayout{}, err
+	for _, code := range []string{"uri_invalid", "uri_unsupported", "not_a_tty", "copy_incomplete", "core_missing"} {
+		if err := requireCode(file.Errors.Local, code); err != nil {
+			return vocabularyFile{}, nil, aadLayout{}, err
+		}
 	}
 	e := file.Envelope
-	if e.Name == "" || e.KDF == "" || e.AEAD == "" || e.Encoding == "" {
+	if e.Name == "" || e.AEAD == "" || e.Encoding == "" {
 		return vocabularyFile{}, nil, aadLayout{}, errors.New("v1.json envelope name is empty")
-	}
-	if e.KDF != "argon2id" {
-		return vocabularyFile{}, nil, aadLayout{}, errors.New("v1.json kdf is not implemented")
-	}
-	kdfVersion, err := parseKDFVersion(e.KDFVersion)
-	if err != nil {
-		return vocabularyFile{}, nil, aadLayout{}, err
-	}
-	if kdfVersion != argon2.Version {
-		return vocabularyFile{}, nil, aadLayout{}, errors.New("v1.json kdf_version does not match argon2.Version")
 	}
 	if e.AEAD != "aes-256-gcm" {
 		return vocabularyFile{}, nil, aadLayout{}, errors.New("v1.json aead is not implemented")
@@ -163,13 +138,7 @@ func loadVocabulary(raw []byte) (vocabularyFile, *base64.Encoding, aadLayout, er
 	if e.KeyBytes != 32 || e.NonceBytes != 12 || e.TagBytes != 16 {
 		return vocabularyFile{}, nil, aadLayout{}, errors.New("v1.json aes-256-gcm sizes are inconsistent")
 	}
-	if e.T < 1 || e.P < 1 || e.P > 255 || e.SaltBytes < 1 || e.MaxBytes < 1 {
-		return vocabularyFile{}, nil, aadLayout{}, errors.New("v1.json envelope parameters are empty")
-	}
-	if !argon2MemoryStaysPut(e.M, e.P) {
-		return vocabularyFile{}, nil, aadLayout{}, errors.New("v1.json memory would be rewritten by argon2")
-	}
-	if e.MaxBytes != file.Limits.EnvelopeMaxBytes {
+	if e.MaxBytes < 1 || e.MaxBytes != file.Limits.EnvelopeMaxBytes {
 		return vocabularyFile{}, nil, aadLayout{}, errors.New("v1.json envelope size limits disagree")
 	}
 	if !sameStrings(e.Fields, wireFieldNames()) {
@@ -183,21 +152,12 @@ func loadVocabulary(raw []byte) (vocabularyFile, *base64.Encoding, aadLayout, er
 	if err != nil {
 		return vocabularyFile{}, nil, aadLayout{}, err
 	}
-	if file.PassphraseMinCodepoints < 1 {
-		return vocabularyFile{}, nil, aadLayout{}, errors.New("v1.json passphrase minimum is empty")
-	}
-	if len(file.URISchemes) == 0 {
-		return vocabularyFile{}, nil, aadLayout{}, errors.New("v1.json uri schemes are empty")
-	}
-	for _, scheme := range file.URISchemes {
-		if scheme == "" || strings.ContainsAny(scheme, ":/?#") {
-			return vocabularyFile{}, nil, aadLayout{}, errors.New("v1.json uri scheme is invalid")
-		}
-	}
-	for _, state := range []string{"consumed", "expired", "cancelled"} {
-		if err := requireCode(file.States, state); err != nil {
+	for _, state := range []string{"active", "submitted", "consumed", "expired"} {
+		if err := requireCode(file.SessionStates, state); err != nil {
 			return vocabularyFile{}, nil, aadLayout{}, err
 		}
+	}
+	for _, state := range []string{"consumed", "expired"} {
 		if err := requireCode(file.TerminalStates, state); err != nil {
 			return vocabularyFile{}, nil, aadLayout{}, err
 		}
@@ -227,18 +187,7 @@ func requireCode(list []string, code string) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("v1.json is missing error code %s", code)
-}
-
-func parseKDFVersion(s string) (int, error) {
-	if !strings.HasPrefix(s, "0x") && !strings.HasPrefix(s, "0X") {
-		return 0, errors.New("v1.json kdf_version is not hexadecimal")
-	}
-	v, err := strconv.ParseUint(s[2:], 16, 16)
-	if err != nil {
-		return 0, err
-	}
-	return int(v), nil
+	return fmt.Errorf("v1.json is missing code %s", code)
 }
 
 func encodingFor(name string) (*base64.Encoding, error) {
@@ -248,23 +197,9 @@ func encodingFor(name string) (*base64.Encoding, error) {
 	return base64.RawURLEncoding.Strict(), nil
 }
 
-// argon2MemoryStaysPut reports whether IDKey will hash at this memory size.
-// The library rounds memory down to a multiple of 4*threads KiB and raises it
-// to at least 8*threads KiB. Vocabulary values that would change are refused.
-func argon2MemoryStaysPut(memory, threads uint32) bool {
-	if threads < 1 {
-		return false
-	}
-	unit := 4 * threads
-	if memory < 8*threads || memory%unit != 0 {
-		return false
-	}
-	return true
-}
-
 func compileAAD(e envelopeParams) (aadLayout, error) {
 	var layout aadLayout
-	var asciiN, zeroN, ticketN, saltN int
+	var asciiN, zeroN, sessionN int
 	for _, spec := range e.AAD {
 		switch {
 		case strings.HasPrefix(spec, "ascii:"):
@@ -277,26 +212,19 @@ func compileAAD(e envelopeParams) (aadLayout, error) {
 		case spec == "0x00":
 			layout.parts = append(layout.parts, aadPart{kind: aadZero})
 			zeroN++
-		case strings.HasPrefix(spec, "ticket_hash:"):
-			n, err := strconv.Atoi(spec[len("ticket_hash:"):])
+		case strings.HasPrefix(spec, "session_hash:"):
+			n, err := strconv.Atoi(spec[len("session_hash:"):])
 			if err != nil || n <= 0 {
-				return aadLayout{}, errors.New("v1.json aad ticket hash length is invalid")
+				return aadLayout{}, errors.New("v1.json aad session hash length is invalid")
 			}
-			layout.ticketHashLen = n
-			layout.parts = append(layout.parts, aadPart{kind: aadTicket, n: n})
-			ticketN++
-		case strings.HasPrefix(spec, "salt:"):
-			n, err := strconv.Atoi(spec[len("salt:"):])
-			if err != nil || n != e.SaltBytes {
-				return aadLayout{}, errors.New("v1.json aad salt length does not match salt_bytes")
-			}
-			layout.parts = append(layout.parts, aadPart{kind: aadSalt, n: n})
-			saltN++
+			layout.sessionHashLen = n
+			layout.parts = append(layout.parts, aadPart{kind: aadSessionHash, n: n})
+			sessionN++
 		default:
 			return aadLayout{}, errors.New("v1.json aad part is not recognized")
 		}
 	}
-	if asciiN != 1 || zeroN != 1 || ticketN != 1 || saltN != 1 {
+	if asciiN != 1 || zeroN != 1 || sessionN != 1 {
 		return aadLayout{}, errors.New("v1.json aad is incomplete")
 	}
 	return layout, nil
@@ -349,10 +277,6 @@ func sameFieldSet(got, want []string) bool {
 
 func serverCode(code, text string) error {
 	return vocabCode(vocabulary.Errors.Server, code, text)
-}
-
-func localCode(code, text string) error {
-	return vocabCode(vocabulary.Errors.Local, code, text)
 }
 
 func vocabCode(list []string, code, text string) error {

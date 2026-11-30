@@ -4,6 +4,8 @@ package proxy
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"syscall"
@@ -18,11 +20,22 @@ func terminate(ctx context.Context, pid int) error {
 	if pid <= 1 || pid == os.Getpid() {
 		return errDidNotExit
 	}
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
-	if waitUntilDead(ctx, pid, 2*time.Second) {
+	if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil {
+		if errors.Is(err, syscall.EPERM) {
+			return fmt.Errorf("permission denied stopping pid %d (try: sudo devctl proxy stop): %w", pid, err)
+		}
+		if errors.Is(err, syscall.ESRCH) {
+			if err := syscall.Kill(pid, syscall.SIGTERM); errors.Is(err, syscall.EPERM) {
+				return fmt.Errorf("permission denied stopping pid %d (try: sudo devctl proxy stop): %w", pid, err)
+			}
+		}
+	}
+	if waitUntilDead(ctx, pid, 5*time.Second) {
 		return nil
 	}
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	if err := syscall.Kill(-pid, syscall.SIGKILL); errors.Is(err, syscall.EPERM) {
+		return fmt.Errorf("permission denied killing pid %d (try: sudo devctl proxy stop): %w", pid, err)
+	}
 	if waitUntilDead(ctx, pid, 2*time.Second) {
 		return nil
 	}

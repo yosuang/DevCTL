@@ -1,6 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
 import {
-  bytesEqual,
   decodeB64Url,
   decodeHex,
   encodeB64Url,
@@ -9,9 +8,11 @@ import {
   originFromUrl,
   randomBytes,
   sha256,
+  utf8,
 } from "./bytes";
-import { protocol, type Hint, type ServerError } from "./protocol";
-import { verifySignature, type SignValues } from "./sign";
+import { checkEnvelope } from "./envelope";
+import { protocol, type ServerError, type SessionState } from "./protocol";
+import { verifySignature } from "./sign";
 
 interface SessionRow {
   pubkey: string | null;
@@ -20,38 +21,50 @@ interface SessionRow {
   expires_at: number | null;
   state: string;
   op: number;
-  hello_nonce: string | null;
-  wait_nonce: string | null;
-  hint_v: number | null;
-  hint_state: string | null;
-  hint_ticket_hash: string | null;
-  hint_seed_nonce: string | null;
-  hint_expires_at: number | null;
-  origin: string | null;
+  envelope: string | null;
+  envelope_sha256: string | null;
 }
 
-export interface SessionChallengeResult {
-  v: number;
+interface WsAttachment {
+  authed: boolean;
   nonce?: string;
-  error?: ServerError;
+  origin?: string;
+  sessionHash?: string;
 }
 
 export interface HelloResult {
   v: number;
   error?: ServerError;
   fingerprint?: string;
+  expires_at?: number;
 }
 
 export interface SessionPreviewResult {
   v: number;
+  state?: SessionState;
   fingerprint?: string;
-  pubkey?: string;
+  expires_at?: number;
+  remaining_ms?: number;
+  error?: ServerError;
+}
+
+export interface SubmitResult {
+  v: number;
+  state?: SessionState;
   error?: ServerError;
 }
 
 export interface WaitResult {
   v: number;
-  hint?: Hint | null;
+  state?: SessionState;
+  envelope?: string;
+  envelope_sha256?: string;
+  error?: ServerError;
+}
+
+export interface AckResult {
+  v: number;
+  state?: SessionState;
   error?: ServerError;
 }
 
@@ -77,145 +90,181 @@ export class SessionDO extends DurableObject<Env> {
           expires_at INTEGER,
           state TEXT NOT NULL,
           op INTEGER NOT NULL,
-          hello_nonce TEXT,
-          wait_nonce TEXT,
-          hint_v INTEGER,
-          hint_state TEXT,
-          hint_ticket_hash TEXT,
-          hint_seed_nonce TEXT,
-          hint_expires_at INTEGER,
-          origin TEXT
+          envelope TEXT,
+          envelope_sha256 TEXT
         )`,
       );
+      const cols = this.ctx.storage.sql
+        .exec<{ name: string }>("PRAGMA table_info(session)")
+        .toArray()
+        .map((col) => col.name);
+      if (!cols.includes("envelope")) {
+        this.ctx.storage.sql.exec("ALTER TABLE session ADD COLUMN envelope TEXT");
+      }
+      if (!cols.includes("envelope_sha256")) {
+        this.ctx.storage.sql.exec("ALTER TABLE session ADD COLUMN envelope_sha256 TEXT");
+      }
     });
-  }
-
-  async challenge(input: { sessionHash: string; purpose: string }): Promise<SessionChallengeResult> {
-    if (input.purpose !== "hello" && input.purpose !== "wait") {
-      return { v: protocol.version, error: "bad_request" };
-    }
-    if (!/^[0-9a-f]{64}$/.test(input.sessionHash)) {
-      return { v: protocol.version, error: "bad_request" };
-    }
-    const nonce = encodeB64Url(randomBytes(protocol.nonce_bytes));
-    this.#ensure(input.sessionHash);
-    const row = this.#load();
-    if (row?.session_hash && row.session_hash !== input.sessionHash) {
-      return { v: protocol.version, error: "forbidden" };
-    }
-    if (input.purpose === "hello") {
-      this.ctx.storage.sql.exec("UPDATE session SET hello_nonce = ? WHERE id = 1", nonce);
-    } else {
-      this.ctx.storage.sql.exec("UPDATE session SET wait_nonce = ? WHERE id = 1", nonce);
-    }
-    return { v: protocol.version, nonce };
   }
 
   async hello(input: {
     sessionHash: string;
     pubkey: string;
-    nonce: string;
     signature: string;
     origin: string;
+    grant_id?: string;
+    grant_source?: string;
   }): Promise<HelloResult> {
     const pubkey = fixed(input.pubkey, protocol.pubkey_bytes);
-    const nonce = fixed(input.nonce, protocol.nonce_bytes);
     const signature = decodeB64Url(input.signature);
     const sessionHash = decodeHex(input.sessionHash);
-    if (!pubkey || !nonce || !signature || signature.length !== 64 || !sessionHash || sessionHash.length !== 32) {
+    if (!pubkey || !signature || signature.length !== 64 || !sessionHash || sessionHash.length !== 32) {
       return { v: protocol.version, error: "bad_request" };
     }
-    const row = this.#load();
-    if (!row || !row.hello_nonce) return { v: protocol.version, error: "unauthorized" };
-    const storedNonce = fixed(row.hello_nonce, protocol.nonce_bytes);
-    if (!storedNonce || !bytesEqual(storedNonce, nonce)) {
+    const ok = await verifySignature(
+      "hello",
+      {
+        origin: input.origin,
+        receiver_pubkey: pubkey,
+        pubkey,
+        session_hash: sessionHash,
+      },
+      pubkey,
+      signature,
+    );
+    if (!ok) return { v: protocol.version, error: "unauthorized" };
+
+    const existing = this.#load();
+    if (existing) {
+      if (existing.session_hash && existing.session_hash !== input.sessionHash) {
+        return { v: protocol.version, error: "forbidden" };
+      }
+      if (existing.pubkey && existing.pubkey !== input.pubkey) {
+        return { v: protocol.version, error: "forbidden" };
+      }
+      if (this.#isExpired(existing)) {
+        this.#expire();
+        return { v: protocol.version, error: "expired" };
+      }
+      if (existing.state === "consumed") {
+        return { v: protocol.version, error: "consumed" };
+      }
+      return {
+        v: protocol.version,
+        fingerprint: await fingerprint(pubkey),
+        expires_at: Number(existing.expires_at ?? 0),
+      };
+    }
+
+    if (!input.grant_id || !input.grant_source) {
       return { v: protocol.version, error: "unauthorized" };
     }
-    const values: SignValues = {
-      origin: input.origin,
-      server_nonce: nonce,
-      receiver_pubkey: pubkey,
-      pubkey,
-      session_hash: sessionHash,
+    const admitted = await this.env.GATE.getByName(input.grant_source).consume(input.grant_id, input.sessionHash);
+    if (!admitted) {
+      return { v: protocol.version, error: "unauthorized" };
+    }
+
+    const now = Date.now();
+    const expiresAt = now + protocol.limits.session_ttl_ms;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO session (id, pubkey, session_hash, hello_at, expires_at, state, op, envelope, envelope_sha256)
+       VALUES (1, ?, ?, ?, ?, ?, 0, NULL, NULL)`,
+      input.pubkey,
+      input.sessionHash,
+      now,
+      expiresAt,
+      "active",
+    );
+    await this.ctx.storage.setAlarm(expiresAt);
+    return {
+      v: protocol.version,
+      fingerprint: await fingerprint(pubkey),
+      expires_at: expiresAt,
     };
-    const ok = await verifySignature("hello", values, pubkey, signature);
-    if (!ok) return { v: protocol.version, error: "unauthorized" };
-    const committed = this.#commitHello(input.sessionHash, input.pubkey, input.nonce);
-    if (committed.error) return { v: protocol.version, error: committed.error };
-    if (committed.schedule) await this.ctx.storage.setAlarm(committed.schedule);
-    return { v: protocol.version, fingerprint: await fingerprint(pubkey) };
   }
 
   async preview(input: { sessionHash: string }): Promise<SessionPreviewResult> {
     const row = this.#load();
-    if (!row?.pubkey || row.session_hash !== input.sessionHash || row.state === "expired") {
+    if (!row?.pubkey || row.session_hash !== input.sessionHash) {
       return { v: protocol.version, error: "session_not_found" };
+    }
+    if (this.#isExpired(row)) {
+      this.#expire();
+      return { v: protocol.version, error: "expired" };
+    }
+    if (row.state === "consumed") {
+      return { v: protocol.version, error: "consumed" };
     }
     const pubkey = fixed(row.pubkey, protocol.pubkey_bytes);
     if (!pubkey) return { v: protocol.version, error: "session_not_found" };
+    const expiresAt = Number(row.expires_at ?? 0);
+    const remaining = Math.max(0, expiresAt - Date.now());
     return {
       v: protocol.version,
+      state: this.#sessionState(row.state),
       fingerprint: await fingerprint(pubkey),
-      pubkey: row.pubkey,
+      expires_at: expiresAt,
+      remaining_ms: remaining,
     };
   }
 
-  async previewPubkey(input: { capability: string }): Promise<{ pubkey: string } | { error: ServerError }> {
-    const raw = fixed(input.capability, protocol.capability_bytes);
-    if (!raw) return { error: "session_not_found" };
-    const sessionHash = encodeHex(await sha256(raw));
+  async submit(input: { sessionHash: string; envelope: string }): Promise<SubmitResult> {
     const row = this.#load();
-    if (!row?.pubkey || row.session_hash !== sessionHash || row.state === "expired") {
-      return { error: "session_not_found" };
+    if (!row?.pubkey || row.session_hash !== input.sessionHash) {
+      return { v: protocol.version, error: "session_not_found" };
     }
-    return { pubkey: row.pubkey };
-  }
-
-  async notify(hint: Hint): Promise<boolean> {
-    if (hint.v !== protocol.version || !this.#hintState(hint.state)) return false;
-    if (!/^[0-9a-f]{64}$/.test(hint.ticket_hash)) return false;
-    const seed = fixed(hint.seed_nonce, protocol.nonce_bytes);
-    if (!seed || !Number.isFinite(hint.expires_at)) return false;
-    const row = this.#load();
-    if (!row?.pubkey || row.state === "expired") return false;
+    if (this.#isExpired(row)) {
+      this.#expire();
+      return { v: protocol.version, error: "expired" };
+    }
+    if (row.state === "consumed") {
+      return { v: protocol.version, error: "consumed" };
+    }
+    if (row.state !== "active") {
+      return { v: protocol.version, error: "conflict" };
+    }
+    const envelopeErr = checkEnvelope(input.envelope);
+    if (envelopeErr) {
+      return { v: protocol.version, error: envelopeErr };
+    }
+    const envelopeSha256 = encodeHex(await sha256(utf8(input.envelope)));
     this.ctx.storage.sql.exec(
-      `UPDATE session
-       SET hint_v = ?, hint_state = ?, hint_ticket_hash = ?, hint_seed_nonce = ?, hint_expires_at = ?, expires_at = ?
-       WHERE id = 1`,
-      hint.v,
-      hint.state,
-      hint.ticket_hash,
-      hint.seed_nonce,
-      hint.expires_at,
-      hint.expires_at,
+      "UPDATE session SET state = ?, envelope = ?, envelope_sha256 = ? WHERE id = 1 AND state = ?",
+      "submitted",
+      input.envelope,
+      envelopeSha256,
+      "active",
     );
-    await this.ctx.storage.setAlarm(hint.expires_at);
-    const message = JSON.stringify(this.#publicHint(hint));
+    const message = JSON.stringify({
+      v: protocol.version,
+      type: protocol.ws_messages[3],
+      envelope: input.envelope,
+      envelope_sha256: envelopeSha256,
+    });
     for (const socket of this.ctx.getWebSockets()) {
+      const attachment = socket.deserializeAttachment() as WsAttachment | null;
+      if (!attachment?.authed) continue;
       try {
         socket.send(message);
       } catch {
-        // The hint is already stored for wait.
+        // The envelope stays stored for wait polling or late WS auth.
       }
     }
-    return true;
+    return { v: protocol.version, state: "submitted" };
   }
 
   async wait(input: {
     sessionHash: string;
     pubkey: string;
-    nonce: string;
     counter: number;
     signature: string;
     origin: string;
   }): Promise<WaitResult> {
     const pubkey = fixed(input.pubkey, protocol.pubkey_bytes);
-    const nonce = fixed(input.nonce, protocol.nonce_bytes);
     const signature = decodeB64Url(input.signature);
     const sessionHash = decodeHex(input.sessionHash);
     if (
       !pubkey ||
-      !nonce ||
       !signature ||
       signature.length !== 64 ||
       !sessionHash ||
@@ -225,20 +274,16 @@ export class SessionDO extends DurableObject<Env> {
       return { v: protocol.version, error: "bad_request" };
     }
     const row = this.#load();
-    if (!row?.pubkey || !row.wait_nonce || row.session_hash !== input.sessionHash) {
+    if (!row?.pubkey || row.session_hash !== input.sessionHash) {
+      return { v: protocol.version, error: "session_not_found" };
+    }
+    if (row.pubkey !== input.pubkey) {
       return { v: protocol.version, error: "unauthorized" };
     }
-    const storedNonce = fixed(row.wait_nonce, protocol.nonce_bytes);
-    const storedKey = fixed(row.pubkey, protocol.pubkey_bytes);
-    if (!storedNonce || !storedKey || !bytesEqual(storedNonce, nonce) || !bytesEqual(storedKey, pubkey)) {
-      return { v: protocol.version, error: "unauthorized" };
-    }
-    if (Number(row.op) !== input.counter) return { v: protocol.version, error: "conflict" };
     const ok = await verifySignature(
       "wait",
       {
         origin: input.origin,
-        server_nonce: nonce,
         receiver_pubkey: pubkey,
         pubkey,
         session_hash: sessionHash,
@@ -248,20 +293,106 @@ export class SessionDO extends DurableObject<Env> {
       signature,
     );
     if (!ok) return { v: protocol.version, error: "unauthorized" };
-    return this.#commitWait(input.nonce, input.counter);
+    if (this.#isExpired(row)) {
+      this.#expire();
+      return { v: protocol.version, error: "expired" };
+    }
+    if (row.state === "consumed") {
+      return { v: protocol.version, error: "consumed" };
+    }
+    if (Number(row.op) !== input.counter) {
+      return { v: protocol.version, error: "conflict" };
+    }
+    this.ctx.storage.sql.exec("UPDATE session SET op = ? WHERE id = 1", Number(row.op) + 1);
+    const out: WaitResult = {
+      v: protocol.version,
+      state: this.#sessionState(row.state),
+    };
+    if (row.state === "submitted" && row.envelope !== null && row.envelope_sha256 !== null) {
+      out.envelope = row.envelope;
+      out.envelope_sha256 = row.envelope_sha256;
+    }
+    return out;
+  }
+
+  async ack(input: {
+    sessionHash: string;
+    pubkey: string;
+    counter: number;
+    envelopeSha256: string;
+    signature: string;
+    origin: string;
+  }): Promise<AckResult> {
+    const pubkey = fixed(input.pubkey, protocol.pubkey_bytes);
+    const signature = decodeB64Url(input.signature);
+    const sessionHash = decodeHex(input.sessionHash);
+    const envelopeHashBytes = decodeHex(input.envelopeSha256);
+    if (
+      !pubkey ||
+      !signature ||
+      signature.length !== 64 ||
+      !sessionHash ||
+      !envelopeHashBytes ||
+      envelopeHashBytes.length !== 32 ||
+      !Number.isSafeInteger(input.counter) ||
+      input.counter < 0
+    ) {
+      return { v: protocol.version, error: "bad_request" };
+    }
+    const row = this.#load();
+    if (!row?.pubkey || row.session_hash !== input.sessionHash) {
+      return { v: protocol.version, error: "session_not_found" };
+    }
+    if (row.pubkey !== input.pubkey) {
+      return { v: protocol.version, error: "unauthorized" };
+    }
+    const ok = await verifySignature(
+      "ack",
+      {
+        origin: input.origin,
+        receiver_pubkey: pubkey,
+        pubkey,
+        session_hash: sessionHash,
+        counter: input.counter,
+        envelope_sha256: envelopeHashBytes,
+      },
+      pubkey,
+      signature,
+    );
+    if (!ok) return { v: protocol.version, error: "unauthorized" };
+    if (this.#isExpired(row)) {
+      this.#expire();
+      return { v: protocol.version, error: "expired" };
+    }
+    if (row.state === "consumed") {
+      return { v: protocol.version, error: "consumed" };
+    }
+    if (Number(row.op) !== input.counter || row.state !== "submitted" || row.envelope_sha256 !== input.envelopeSha256) {
+      return { v: protocol.version, error: "conflict" };
+    }
+    this.ctx.storage.sql.exec(
+      "UPDATE session SET state = ?, envelope = NULL, op = ? WHERE id = 1",
+      "consumed",
+      Number(row.op) + 1,
+    );
+    for (const socket of this.ctx.getWebSockets()) {
+      try {
+        socket.close(1000, "consumed");
+      } catch {
+        // Ignore already-closed sockets.
+      }
+    }
+    return { v: protocol.version, state: "consumed" };
   }
 
   async alarm(): Promise<void> {
     const row = this.#load();
-    if (!row?.expires_at || row.state === "expired") return;
+    if (!row?.expires_at || row.state === "expired" || row.state === "consumed") return;
     if (Date.now() < Number(row.expires_at)) {
       await this.ctx.storage.setAlarm(Number(row.expires_at));
       return;
     }
-    this.ctx.storage.sql.exec(
-      "UPDATE session SET state = ?, hello_nonce = NULL, wait_nonce = NULL WHERE id = 1",
-      "expired",
-    );
+    this.#expire();
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -273,20 +404,24 @@ export class SessionDO extends DurableObject<Env> {
       return new Response(null, { status: protocol.error_status.unauthorized });
     }
     const row = this.#load();
-    if (row?.session_hash && row.session_hash !== sessionHash) {
-      return new Response(null, { status: protocol.error_status.forbidden });
+    if (!row?.pubkey || row.session_hash !== sessionHash) {
+      return new Response(null, { status: protocol.error_status.session_not_found });
     }
-    this.#ensure(sessionHash);
+    if (this.#isExpired(row)) {
+      this.#expire();
+      return new Response(null, { status: protocol.error_status.expired });
+    }
+    if (row.state === "consumed") {
+      return new Response(null, { status: protocol.error_status.consumed });
+    }
+
     const nonce = encodeB64Url(randomBytes(protocol.nonce_bytes));
     const origin = originFromUrl(new URL(request.url));
-    this.ctx.storage.sql.exec(
-      "UPDATE session SET hello_nonce = ?, origin = ? WHERE id = 1",
-      nonce,
-      origin,
-    );
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
+    const attachment: WsAttachment = { authed: false, nonce, origin, sessionHash };
+    server.serializeAttachment(attachment);
     this.ctx.acceptWebSocket(server);
     server.send(
       JSON.stringify({
@@ -323,118 +458,104 @@ export class SessionDO extends DurableObject<Env> {
       ws.send(JSON.stringify({ v: protocol.version, error: "bad_request" }));
       return;
     }
-    const row = this.#load();
-    if (!row?.session_hash || !row.hello_nonce || !row.origin) {
+    const attachment = ws.deserializeAttachment() as WsAttachment | null;
+    if (!attachment?.nonce || !attachment.origin || !attachment.sessionHash) {
       ws.send(JSON.stringify({ v: protocol.version, error: "unauthorized" }));
       return;
     }
-    const result = await this.hello({
-      sessionHash: row.session_hash,
-      pubkey: body.pubkey,
-      nonce: row.hello_nonce,
-      signature: body.signature,
-      origin: row.origin,
-    });
-    if (result.error) {
-      ws.send(JSON.stringify({ v: protocol.version, error: result.error }));
+    const pubkey = fixed(body.pubkey, protocol.pubkey_bytes);
+    const nonce = fixed(attachment.nonce, protocol.nonce_bytes);
+    const signature = decodeB64Url(body.signature);
+    const sessionHash = decodeHex(attachment.sessionHash);
+    if (!pubkey || !nonce || !signature || signature.length !== 64 || !sessionHash) {
+      ws.send(JSON.stringify({ v: protocol.version, error: "bad_request" }));
       return;
     }
-    ws.send(JSON.stringify({ v: protocol.version, type: protocol.ws_messages[0], fingerprint: result.fingerprint }));
+    const row = this.#load();
+    if (!row?.pubkey || row.session_hash !== attachment.sessionHash) {
+      ws.send(JSON.stringify({ v: protocol.version, error: "session_not_found" }));
+      return;
+    }
+    if (row.pubkey !== body.pubkey) {
+      ws.send(JSON.stringify({ v: protocol.version, error: "forbidden" }));
+      return;
+    }
+    if (this.#isExpired(row)) {
+      this.#expire();
+      ws.send(JSON.stringify({ v: protocol.version, error: "expired" }));
+      return;
+    }
+    if (row.state === "consumed") {
+      ws.send(JSON.stringify({ v: protocol.version, error: "consumed" }));
+      return;
+    }
+    const ok = await verifySignature(
+      "ws_hello",
+      {
+        origin: attachment.origin,
+        server_nonce: nonce,
+        receiver_pubkey: pubkey,
+        pubkey,
+        session_hash: sessionHash,
+      },
+      pubkey,
+      signature,
+    );
+    if (!ok) {
+      ws.send(JSON.stringify({ v: protocol.version, error: "unauthorized" }));
+      return;
+    }
+    ws.serializeAttachment({ authed: true, sessionHash: attachment.sessionHash } satisfies WsAttachment);
+    ws.send(
+      JSON.stringify({
+        v: protocol.version,
+        type: protocol.ws_messages[0],
+        fingerprint: await fingerprint(pubkey),
+      }),
+    );
+    if (row.state === "submitted" && row.envelope !== null && row.envelope_sha256 !== null) {
+      ws.send(
+        JSON.stringify({
+          v: protocol.version,
+          type: protocol.ws_messages[3],
+          envelope: row.envelope,
+          envelope_sha256: row.envelope_sha256,
+        }),
+      );
+    }
   }
 
   async webSocketClose(): Promise<void> {
-    // Closing the socket does not change ticket state. This object has no ticket write path.
+    // Closing a socket does not mutate session state.
   }
 
-  #commitHello(
-    sessionHash: string,
-    pubkey: string,
-    nonce: string,
-  ): { error?: ServerError; schedule?: number } {
-    const row = this.#load();
-    if (!row || row.hello_nonce !== nonce) return { error: "unauthorized" };
-    if (row.session_hash && row.session_hash !== sessionHash) return { error: "forbidden" };
-    if (row.pubkey && row.pubkey !== pubkey) return { error: "forbidden" };
-    const now = Date.now();
-    if (!row.pubkey) {
-      const expiresAt = now + protocol.limits.session_ttl_ms;
-      this.ctx.storage.sql.exec(
-        `UPDATE session
-         SET pubkey = ?, session_hash = ?, hello_at = ?, expires_at = ?, state = ?, hello_nonce = NULL
-         WHERE id = 1`,
-        pubkey,
-        sessionHash,
-        now,
-        expiresAt,
-        "active",
-      );
-      return { schedule: expiresAt };
+  #isExpired(row: SessionRow): boolean {
+    if (row.state === "expired") return true;
+    return row.expires_at !== null && Date.now() >= Number(row.expires_at);
+  }
+
+  #expire(): void {
+    this.ctx.storage.sql.exec("UPDATE session SET state = ?, envelope = NULL WHERE id = 1", "expired");
+    for (const socket of this.ctx.getWebSockets()) {
+      try {
+        socket.close(1000, "expired");
+      } catch {
+        // Ignore already-closed sockets.
+      }
     }
-    this.ctx.storage.sql.exec("UPDATE session SET hello_nonce = NULL WHERE id = 1");
-    return {};
   }
 
-  #commitWait(nonce: string, counter: number): WaitResult {
-    const row = this.#load();
-    if (!row || row.wait_nonce !== nonce || Number(row.op) !== counter) {
-      return { v: protocol.version, error: "unauthorized" };
+  #sessionState(value: string): SessionState {
+    if ((protocol.session_states as readonly string[]).includes(value)) {
+      return value as SessionState;
     }
-    this.ctx.storage.sql.exec(
-      "UPDATE session SET op = ?, wait_nonce = NULL WHERE id = 1",
-      Number(row.op) + 1,
-    );
-    return { v: protocol.version, hint: this.#hint(row) };
-  }
-
-  #hint(row: SessionRow): Hint | null {
-    if (
-      row.hint_v === null ||
-      row.hint_state === null ||
-      row.hint_ticket_hash === null ||
-      row.hint_seed_nonce === null ||
-      row.hint_expires_at === null ||
-      !this.#hintState(row.hint_state)
-    ) {
-      return null;
-    }
-    return {
-      v: Number(row.hint_v),
-      state: row.hint_state,
-      ticket_hash: row.hint_ticket_hash,
-      seed_nonce: row.hint_seed_nonce,
-      expires_at: Number(row.hint_expires_at),
-    };
-  }
-
-  #publicHint(hint: Hint): Hint {
-    return {
-      v: hint.v,
-      state: hint.state,
-      ticket_hash: hint.ticket_hash,
-      seed_nonce: hint.seed_nonce,
-      expires_at: hint.expires_at,
-    };
-  }
-
-  #hintState(state: string): state is Hint["state"] {
-    return (protocol.hint_states as readonly string[]).includes(state);
-  }
-
-  #ensure(sessionHash: string): void {
-    const row = this.#load();
-    if (row) return;
-    this.ctx.storage.sql.exec(
-      "INSERT INTO session (id, session_hash, state, op) VALUES (1, ?, ?, 0)",
-      sessionHash,
-      "active",
-    );
+    return "active";
   }
 
   #load(): SessionRow | null {
     const rows = this.ctx.storage.sql
       .exec(
-        `SELECT pubkey, session_hash, hello_at, expires_at, state, op, hello_nonce, wait_nonce,
-                hint_v, hint_state, hint_ticket_hash, hint_seed_nonce, hint_expires_at, origin
+        `SELECT pubkey, session_hash, hello_at, expires_at, state, op, envelope, envelope_sha256
          FROM session WHERE id = 1`,
       )
       .toArray() as unknown as SessionRow[];

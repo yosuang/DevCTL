@@ -22,14 +22,13 @@
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",
-    "run_worker_first": ["/v1/*", "/artifacts", "/artifacts/*", "/install.sh", "/install.ps1"]
+    "run_worker_first": ["/v1/*", "/artifacts", "/artifacts/*", "/install.sh", "/install.ps1", "/p", "/p.html", "/", "/index.html"]
   },
   "r2_buckets": [
     { "binding": "ARTIFACTS", "bucket_name": "devctl-artifacts" }
   ],
   "durable_objects": {
     "bindings": [
-      { "name": "TICKET", "class_name": "TicketDO" },
       { "name": "SESSION", "class_name": "SessionDO" },
       { "name": "GATE", "class_name": "CreateGate" }
     ]
@@ -38,6 +37,10 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["TicketDO", "SessionDO", "CreateGate"]
+    },
+    {
+      "tag": "v2",
+      "deleted_classes": ["TicketDO"]
     }
   ]
 }

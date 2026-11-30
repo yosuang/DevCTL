@@ -10,28 +10,10 @@ import (
 	"io"
 	"runtime"
 	"strings"
-	"sync"
-
-	"golang.org/x/crypto/argon2"
-)
-
-type idKeyFunc func(password, salt []byte, time, memory uint32, threads uint8, keyLen uint32) []byte
-
-// deriveEnvelopeKey is argon2.IDKey. IDKey takes no secret and no associated
-// data, so the ticket hash is bound in the AEAD additional data instead.
-// Tests replace this to prove a rejected envelope returns before the KDF.
-var (
-	kdfMu             sync.Mutex
-	deriveEnvelopeKey idKeyFunc = argon2.IDKey
 )
 
 type wireEnvelope struct {
 	V     uint32 `json:"v"`
-	KDF   string `json:"kdf"`
-	M     uint32 `json:"m"`
-	T     uint32 `json:"t"`
-	P     uint32 `json:"p"`
-	Salt  string `json:"salt"`
 	AEAD  string `json:"aead"`
 	Nonce string `json:"nonce"`
 	CT    string `json:"ct"`
@@ -39,16 +21,8 @@ type wireEnvelope struct {
 
 type parsedEnvelope struct {
 	wire  wireEnvelope
-	salt  []byte
 	nonce []byte
 	ct    []byte
-}
-
-func kdf(password, salt []byte, time, memory uint32, threads uint8, keyLen uint32) []byte {
-	kdfMu.Lock()
-	fn := deriveEnvelopeKey
-	kdfMu.Unlock()
-	return fn(password, salt, time, memory, threads, keyLen)
 }
 
 func zeroBytes(b []byte) {
@@ -75,11 +49,6 @@ func checkCipherSizes() error {
 func checkMarshalShape() error {
 	raw, err := marshalWire(wireEnvelope{
 		V:     uint32(vocabulary.Version),
-		KDF:   vocabulary.Envelope.KDF,
-		M:     vocabulary.Envelope.M,
-		T:     vocabulary.Envelope.T,
-		P:     vocabulary.Envelope.P,
-		Salt:  "AA",
 		AEAD:  vocabulary.Envelope.AEAD,
 		Nonce: "AA",
 		CT:    "AA",
@@ -97,15 +66,21 @@ func checkMarshalShape() error {
 	return nil
 }
 
-// sealEnvelope encrypts plaintext for ticketHash.
-// One trailing newline is removed first. The stored bytes are not re-encoded.
-func sealEnvelope(passphrase string, ticketHash, plaintext []byte) ([]byte, error) {
+// SealEnvelope encrypts plaintext with key (32 bytes) and binds it to sessionHash via AES-256-GCM AAD.
+// One trailing newline is removed first.
+func SealEnvelope(key, sessionHash, plaintext []byte) ([]byte, error) {
 	if vocabularyErr != nil {
 		return nil, vocabularyErr
 	}
+	if len(key) != vocabulary.Envelope.KeyBytes {
+		return nil, serverCode("bad_request", "envelope key length is invalid")
+	}
+	if len(sessionHash) != aad.sessionHashLen {
+		return nil, serverCode("bad_request", "session hash length is not the fixed size")
+	}
 	plain := stripOneTrailingNewline(plaintext)
 	if len(plain) == 0 {
-		return nil, localCode("uri_invalid", "plaintext is empty")
+		return nil, serverCode("bad_request", "plaintext is empty")
 	}
 	if len(plain) > vocabulary.Envelope.MaxBytes {
 		return nil, serverCode("too_large", "envelope exceeds the maximum size")
@@ -117,38 +92,21 @@ func sealEnvelope(passphrase string, ticketHash, plaintext []byte) ([]byte, erro
 	if !fits {
 		return nil, serverCode("too_large", "envelope exceeds the maximum size")
 	}
-	if len(ticketHash) != aad.ticketHashLen {
-		return nil, serverCode("bad_request", "ticket hash length is not the fixed size")
-	}
-	salt, err := randomBytes(vocabulary.Envelope.SaltBytes)
-	if err != nil {
-		return nil, err
-	}
 	nonce, err := randomBytes(vocabulary.Envelope.NonceBytes)
 	if err != nil {
 		return nil, err
 	}
-	key, err := deriveFixedKey(passphrase, salt)
-	if err != nil {
-		return nil, err
-	}
-	defer zeroBytes(key)
 	aead, err := openAEAD(key)
 	if err != nil {
 		return nil, err
 	}
-	ad, err := additionalData(ticketHash, salt)
+	ad, err := additionalData(sessionHash)
 	if err != nil {
 		return nil, err
 	}
 	ct := aead.Seal(nil, nonce, plain, ad)
 	raw, err := marshalWire(wireEnvelope{
 		V:     uint32(vocabulary.Version),
-		KDF:   vocabulary.Envelope.KDF,
-		M:     vocabulary.Envelope.M,
-		T:     vocabulary.Envelope.T,
-		P:     vocabulary.Envelope.P,
-		Salt:  b64url.EncodeToString(salt),
 		AEAD:  vocabulary.Envelope.AEAD,
 		Nonce: b64url.EncodeToString(nonce),
 		CT:    b64url.EncodeToString(ct),
@@ -162,26 +120,36 @@ func sealEnvelope(passphrase string, ticketHash, plaintext []byte) ([]byte, erro
 	return raw, nil
 }
 
-// openEnvelope decrypts an envelope bound to ticketHash.
-// Parameters other than the fixed vocabulary are rejected before the KDF.
-func openEnvelope(passphrase string, ticketHash, raw []byte) ([]byte, error) {
+// OpenEnvelope decrypts an AES-256-GCM envelope bound to sessionHash using the ephemeral key k.
+func OpenEnvelope(key, sessionHash, raw []byte) ([]byte, error) {
+	if vocabularyErr != nil {
+		return nil, vocabularyErr
+	}
+	if len(key) != vocabulary.Envelope.KeyBytes {
+		return nil, serverCode("bad_request", "envelope key length is invalid")
+	}
+	if len(sessionHash) != aad.sessionHashLen {
+		return nil, serverCode("bad_request", "session hash length is not the fixed size")
+	}
 	parsed, err := parseEnvelope(raw)
 	if err != nil {
 		return nil, err
 	}
-	if len(ticketHash) != aad.ticketHashLen {
-		return nil, serverCode("bad_request", "ticket hash length is not the fixed size")
-	}
-	key, err := deriveFixedKey(passphrase, parsed.salt)
+	aead, err := openAEAD(key)
 	if err != nil {
 		return nil, err
 	}
-	defer zeroBytes(key)
-	return decrypt(key, parsed, ticketHash)
+	ad, err := additionalData(sessionHash)
+	if err != nil {
+		return nil, err
+	}
+	plain, err := aead.Open(nil, parsed.nonce, parsed.ct, ad)
+	if err != nil {
+		return nil, serverCode("unauthorized", "envelope authentication failed")
+	}
+	return plain, nil
 }
 
-// stripOneTrailingNewline removes one trailing newline.
-// A newline is LF, or the CR LF pair. A second newline is kept.
 func stripOneTrailingNewline(in []byte) []byte {
 	if len(in) == 0 || in[len(in)-1] != '\n' {
 		return in
@@ -197,11 +165,6 @@ func envelopeFits(plainLen int) (bool, error) {
 	e := vocabulary.Envelope
 	raw, err := marshalWire(wireEnvelope{
 		V:     uint32(vocabulary.Version),
-		KDF:   e.KDF,
-		M:     e.M,
-		T:     e.T,
-		P:     e.P,
-		Salt:  strings.Repeat("A", b64url.EncodedLen(e.SaltBytes)),
 		AEAD:  e.AEAD,
 		Nonce: strings.Repeat("A", b64url.EncodedLen(e.NonceBytes)),
 		CT:    strings.Repeat("A", b64url.EncodedLen(plainLen+e.TagBytes)),
@@ -210,21 +173,6 @@ func envelopeFits(plainLen int) (bool, error) {
 		return false, err
 	}
 	return len(raw) <= e.MaxBytes, nil
-}
-
-func deriveFixedKey(passphrase string, salt []byte) ([]byte, error) {
-	e := vocabulary.Envelope
-	if len(salt) != e.SaltBytes || e.T < 1 || e.P < 1 || e.P > 255 {
-		return nil, serverCode("unsupported_version", "envelope parameters are not the fixed set")
-	}
-	password := []byte(passphrase)
-	defer zeroBytes(password)
-	key := kdf(password, salt, e.T, e.M, uint8(e.P), uint32(e.KeyBytes))
-	if len(key) != e.KeyBytes {
-		zeroBytes(key)
-		return nil, serverCode("unsupported_version", "envelope parameters are not the fixed set")
-	}
-	return key, nil
 }
 
 func openAEAD(key []byte) (cipher.AEAD, error) {
@@ -242,23 +190,7 @@ func openAEAD(key []byte) (cipher.AEAD, error) {
 	return aead, nil
 }
 
-func decrypt(key []byte, parsed parsedEnvelope, ticketHash []byte) ([]byte, error) {
-	aead, err := openAEAD(key)
-	if err != nil {
-		return nil, err
-	}
-	ad, err := additionalData(ticketHash, parsed.salt)
-	if err != nil {
-		return nil, err
-	}
-	plain, err := aead.Open(nil, parsed.nonce, parsed.ct, ad)
-	if err != nil {
-		return nil, localCode("passphrase_rejected", "authentication failed")
-	}
-	return plain, nil
-}
-
-func additionalData(ticketHash, salt []byte) ([]byte, error) {
+func additionalData(sessionHash []byte) ([]byte, error) {
 	var out []byte
 	for _, part := range aad.parts {
 		switch part.kind {
@@ -266,16 +198,11 @@ func additionalData(ticketHash, salt []byte) ([]byte, error) {
 			out = append(out, part.ascii...)
 		case aadZero:
 			out = append(out, 0)
-		case aadTicket:
-			if len(ticketHash) != part.n {
-				return nil, serverCode("bad_request", "ticket hash length is not the fixed size")
+		case aadSessionHash:
+			if len(sessionHash) != part.n {
+				return nil, serverCode("bad_request", "session hash length is not the fixed size")
 			}
-			out = append(out, ticketHash...)
-		case aadSalt:
-			if len(salt) != part.n {
-				return nil, serverCode("bad_request", "envelope is malformed")
-			}
-			out = append(out, salt...)
+			out = append(out, sessionHash...)
 		default:
 			return nil, serverCode("unsupported_version", "envelope parameters are not the fixed set")
 		}
@@ -319,12 +246,8 @@ func parseEnvelope(raw []byte) (parsedEnvelope, error) {
 		return parsedEnvelope{}, serverCode("bad_request", "envelope is malformed")
 	}
 	e := vocabulary.Envelope
-	if wire.V != uint32(vocabulary.Version) || wire.KDF != e.KDF || wire.AEAD != e.AEAD || wire.M != e.M || wire.T != e.T || wire.P != e.P {
+	if wire.V != uint32(vocabulary.Version) || wire.AEAD != e.AEAD {
 		return parsedEnvelope{}, serverCode("unsupported_version", "envelope parameters are not the fixed set")
-	}
-	salt, err := b64url.DecodeString(wire.Salt)
-	if err != nil || len(salt) != e.SaltBytes {
-		return parsedEnvelope{}, serverCode("bad_request", "envelope is malformed")
 	}
 	nonce, err := b64url.DecodeString(wire.Nonce)
 	if err != nil || len(nonce) != e.NonceBytes {
@@ -334,7 +257,7 @@ func parseEnvelope(raw []byte) (parsedEnvelope, error) {
 	if err != nil || len(ct) <= e.TagBytes {
 		return parsedEnvelope{}, serverCode("bad_request", "envelope is malformed")
 	}
-	return parsedEnvelope{wire: wire, salt: salt, nonce: nonce, ct: ct}, nil
+	return parsedEnvelope{wire: wire, nonce: nonce, ct: ct}, nil
 }
 
 func marshalWire(env wireEnvelope) ([]byte, error) {
@@ -343,11 +266,6 @@ func marshalWire(env wireEnvelope) ([]byte, error) {
 	}
 	values := map[string]any{
 		"v":     env.V,
-		"kdf":   env.KDF,
-		"m":     env.M,
-		"t":     env.T,
-		"p":     env.P,
-		"salt":  env.Salt,
 		"aead":  env.AEAD,
 		"nonce": env.Nonce,
 		"ct":    env.CT,

@@ -1,0 +1,103 @@
+body {
+  margin: 1.5rem auto;
+  max-width: 32rem;
+  padding: 0 1rem;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  line-height: 1.45;
+  color: #111827;
+  background: #ffffff;
+}
+
+h1 {
+  font-size: 1.35rem;
+  margin-bottom: 0.5rem;
+}
+
+.meta-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 1rem;
+  margin: 0.75rem 0;
+}
+
+#fingerprint {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 1.25rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  margin: 0;
+}
+
+#countdown {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.95rem;
+  color: #4b5563;
+  margin: 0;
+}
+
+video,
+textarea,
+label {
+  display: block;
+}
+
+video,
+textarea {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+video {
+  margin-top: 0.75rem;
+  border-radius: 0.5rem;
+  background: #000000;
+}
+
+label {
+  margin-top: 1rem;
+  font-weight: 500;
+}
+
+textarea {
+  margin-top: 0.4rem;
+  height: 8rem;
+  padding: 0.65rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.9rem;
+  border: 1px solid #d1d5db;
+  border-radius: 0.4rem;
+}
+
+.actions {
+  display: flex;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+
+button {
+  font-size: 1rem;
+  padding: 0.65rem 1.15rem;
+  border-radius: 0.4rem;
+  border: 1px solid #d1d5db;
+  background: #f9fafb;
+  color: #111827;
+  cursor: pointer;
+}
+
+button.primary {
+  background: #111827;
+  color: #ffffff;
+  border-color: #111827;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+#status {
+  margin-top: 0.9rem;
+  font-size: 0.95rem;
+  color: #374151;
+}

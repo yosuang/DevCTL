@@ -42,8 +42,12 @@ func (cfg *Config) AddFlags(fs *pflag.FlagSet) {
 	fs.BoolVar(&cfg.Debug, "debug", cfg.Debug, "enable verbose output")
 }
 
-func (cfg *Config) BinDir() string {
-	return filepath.Join(cfg.ConfigDir, "bin")
+func (cfg *Config) AppsDir() string {
+	return filepath.Join(cfg.ConfigDir, "apps")
+}
+
+func (cfg *Config) PersistDir() string {
+	return filepath.Join(cfg.ConfigDir, "persist")
 }
 
 func (cfg *Config) LogDir() string {

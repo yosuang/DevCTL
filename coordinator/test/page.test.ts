@@ -1,42 +1,26 @@
 import { SELF } from "cloudflare:test";
 import { expect, it } from "vitest";
-import { encodeB64Url, encodeHex, fingerprint, sha256 } from "../src/bytes";
+import { decodeB64Url, encodeB64Url, encodeHex, sha256, utf8 } from "../src/bytes";
 import {
-  confirmTicket,
   mount,
-  previewTicketText,
-  sessionCapabilityFromHash,
-  ticketFromText,
-  type ConfirmButton,
+  sealPayload,
+  sessionParamsFromHash,
+  type ActionButton,
   type PagePost,
+  type PayloadField,
   type TextSink,
-  type TicketField,
 } from "../src/page";
 import pageSource from "../src/page.ts?raw";
 import servedSource from "../public/page.js?raw";
 import qrSource from "../public/jsQR.js?raw";
 import { protocol } from "../src/protocol";
-import {
-  CIPHERTEXT,
-  ORIGIN,
-  PASSPHRASE,
-  SHARE_URI,
-  confirmDigest,
-  dumpTicket,
-  exampleBytes,
-  openSession,
-  openTicket,
-  post,
-  receiver,
-} from "./support";
-
-const FORBIDDEN = ["decrypt", "passphrase", "ciphertext", "argon2id", "privateKey"] as const;
+import { ORIGIN, SHARE_URI, dumpSession, openSession, post, receiver } from "./support";
 
 function textSink(): TextSink {
   return { textContent: "" };
 }
 
-function field(): TicketField & { emit(): void } {
+function field(): PayloadField & { emit(): void } {
   let listener: (() => void) | null = null;
   return {
     value: "",
@@ -49,7 +33,7 @@ function field(): TicketField & { emit(): void } {
   };
 }
 
-function button(): ConfirmButton & { emit(): void } {
+function button(): ActionButton & { emit(): void } {
   let listener: (() => void) | null = null;
   return {
     disabled: true,
@@ -62,204 +46,119 @@ function button(): ConfirmButton & { emit(): void } {
   };
 }
 
-it("decode path calls ticket preview only", async () => {
-  const ticket = encodeB64Url(exampleBytes("scan"));
-  const calls: { path: string; body: Record<string, unknown> }[] = [];
-  const preview = await previewTicketText(async (path, body) => {
-    calls.push({ path, body });
-    return { v: protocol.version, state: "open" };
-  }, `noise ${protocol.qr.ticket_prefix}${ticket} tail`);
-  expect(preview).toEqual({ v: protocol.version, state: "open" });
-  expect(calls).toEqual([{ path: protocol.routes.ticket_preview, body: { v: protocol.version, ticket } }]);
-  expect(calls[0]?.body).not.toHaveProperty("confirm");
-  expect(calls.map((call) => call.path)).not.toContain(protocol.routes.ticket_confirm);
-
-  let called = false;
-  const missed = await previewTicketText(async () => {
-    called = true;
-    return {};
-  }, "hello");
-  expect(missed).toBeNull();
-  expect(called).toBe(false);
-  expect(ticketFromText("hello")).toBeNull();
-  expect(sessionCapabilityFromHash("")).toBeNull();
-});
-
-it("confirm callback sends confirm true", async () => {
-  const ticket = encodeB64Url(exampleBytes("conf"));
-  const capability = encodeB64Url(exampleBytes("confs"));
-  const pubkey = new Uint8Array(protocol.pubkey_bytes).fill(7);
-  const nonce = encodeB64Url(new Uint8Array(protocol.nonce_bytes).fill(9));
-  const calls: { path: string; body: Record<string, unknown> }[] = [];
-  const confirmed = await confirmTicket(
-    async (path, body) => {
-      calls.push({ path, body });
-      if (path === protocol.routes.ticket_challenge) return { v: protocol.version, nonce };
-      return { v: protocol.version, state: "bound" };
-    },
-    { ticket, sessionCapability: capability, pubkey: encodeB64Url(pubkey) },
-  );
-  expect(confirmed.state).toBe("bound");
-  expect(calls.map((call) => call.path)).toEqual([protocol.routes.ticket_challenge, protocol.routes.ticket_confirm]);
-  expect(calls[1]?.body.confirm).toBe(true);
-  expect(calls[1]?.body).toMatchObject({
-    v: protocol.version,
-    ticket,
-    session_capability: capability,
-    nonce,
-  });
-  expect(calls[1]?.body.digest).toBe(
-    await confirmDigest({
-      nonce,
-      sessionHash: encodeHex(await sha256(exampleBytes("confs"))),
-      ticketHash: encodeHex(await sha256(exampleBytes("conf"))),
-      pubkey,
-    }),
-  );
-  expect(calls.some((call) => call.path === protocol.routes.ticket_preview)).toBe(false);
-  expect(calls.some((call) => call.path === protocol.routes.ticket_read)).toBe(false);
-  expect(calls.some((call) => call.path === protocol.routes.ticket_ack)).toBe(false);
-
-  const paths: string[] = [];
-  const refused = await confirmTicket(
-    async (path) => {
-      paths.push(path);
-      return { v: protocol.version, error: "ticket_not_found" };
-    },
-    { ticket, sessionCapability: capability, pubkey: encodeB64Url(pubkey) },
-  );
-  expect(paths).toEqual([protocol.routes.ticket_challenge]);
-  expect(refused.error).toBe("ticket_not_found");
-});
-
-it("page script has no decrypt", () => {
-  for (const word of FORBIDDEN) {
+it("page script has no forbidden identifiers and keeps jsQR", () => {
+  for (const word of protocol.browser_forbidden_identifiers) {
     expect(pageSource.includes(word), word).toBe(false);
     expect(servedSource.includes(word), `served ${word}`).toBe(false);
     expect(qrSource.includes(word), `qr ${word}`).toBe(false);
   }
   for (const source of [pageSource, servedSource]) {
-    expect(source).toContain("confirm: true");
-    expect(source).toContain(protocol.routes.ticket_preview);
     expect(source).toContain(protocol.routes.session_preview);
-    expect(source).toContain(protocol.routes.ticket_confirm);
-    expect(source).toContain(protocol.qr.ticket_prefix);
-    expect(source).toContain(protocol.signatures.confirm.scope);
-    expect(source).not.toContain(protocol.routes.ticket_read);
-    expect(source).not.toContain(protocol.routes.ticket_ack);
+    expect(source).toContain(protocol.routes.session_submit);
+    expect(source).toContain(protocol.envelope.name);
+    expect(source).toContain(protocol.envelope.aead);
+    expect(source).toContain("jsQR");
     expect(source).not.toContain('method: "GET"');
     expect(source).not.toContain("<input");
   }
-  expect(servedSource).toContain("jsQR");
 });
 
-it("scan and paste preview, and Confirm sends confirm true", async () => {
-  const token = encodeB64Url(exampleBytes("wire"));
-  const capability = encodeB64Url(exampleBytes("wires"));
-  const pubkey = encodeB64Url(new Uint8Array(protocol.pubkey_bytes).fill(4));
-  const nonce = encodeB64Url(new Uint8Array(protocol.nonce_bytes).fill(5));
-  const calls: { path: string; body: Record<string, unknown> }[] = [];
-  const postMock: PagePost = async (path, body) => {
-    calls.push({ path, body });
-    if (path === protocol.routes.session_preview) {
-      return { v: protocol.version, fingerprint: "abcd-ef01-2345-6789", pubkey };
-    }
-    if (path === protocol.routes.ticket_preview) return { v: protocol.version, state: "open", expires_at: 1 };
-    if (path === protocol.routes.ticket_challenge) return { v: protocol.version, nonce };
-    return { v: protocol.version, state: "bound", fingerprint: "abcd-ef01-2345-6789" };
-  };
+it("parses #sc and #k fragment and encrypts locally for submit", async () => {
+  const who = await receiver();
+  const session = await openSession("pagereal", who);
+  const keyB64 = encodeB64Url(session.key);
+  const hash = `#${protocol.qr.session_fragment_parameter}=${session.capability}&${protocol.qr.key_fragment_parameter}=${keyB64}`;
+
+  const parsed = sessionParamsFromHash(hash);
+  expect(parsed).not.toBeNull();
+  expect(sessionParamsFromHash(`#sc=${session.capability}`)).toBeNull();
+
   const fingerprintSink = textSink();
-  const status = textSink();
-  const ticket = field();
-  const confirm = button();
+  const countdownSink = textSink();
+  const statusSink = textSink();
+  const payloadField = field();
+  const scanBtn = button();
+  const submitBtn = button();
   let settled = Promise.resolve();
+  let hashCleared = false;
+
+  const calls: string[] = [];
+  const transport: PagePost = async (path, body) => {
+    calls.push(path);
+    const res = await post(path, body);
+    expect(res.text).not.toContain(SHARE_URI);
+    return res.json;
+  };
+
   await mount({
-    hash: `#${protocol.qr.session_fragment_parameter}=${capability}`,
+    hash,
     fingerprint: fingerprintSink,
-    status,
-    ticket,
-    confirm,
+    countdown: countdownSink,
+    status: statusSink,
+    payload: payloadField,
+    scan: scanBtn,
+    submit: submitBtn,
     camera: null,
-    post: postMock,
-    watch: (onText) => {
-      onText(`${protocol.qr.ticket_prefix}${token}`);
+    post: transport,
+    clearHash: () => {
+      hashCleared = true;
     },
     onSettle: (done) => {
       settled = done;
     },
   });
-  expect(fingerprintSink.textContent).toBe("abcd-ef01-2345-6789");
-  await settled;
-  expect(calls.map((call) => call.path)).toEqual([protocol.routes.session_preview, protocol.routes.ticket_preview]);
-  expect(calls[1]?.body).toEqual({ v: protocol.version, ticket: token });
-  expect(calls[1]?.body).not.toHaveProperty("confirm");
-  expect(confirm.disabled).toBe(false);
-  expect(status.textContent).toBe("Ticket is open. Press Confirm to bind.");
 
-  const pasted = encodeB64Url(exampleBytes("wirep"));
-  ticket.value = `${protocol.qr.ticket_prefix}${pasted}`;
-  ticket.emit();
+  expect(fingerprintSink.textContent).toMatch(/^[0-9a-f]{4}(-[0-9a-f]{4}){3}$/);
+  expect(countdownSink.textContent).toMatch(/^\d\d:\d\d$/);
+  expect(submitBtn.disabled).toBe(true);
+
+  payloadField.value = SHARE_URI;
+  payloadField.emit();
+  expect(submitBtn.disabled).toBe(false);
+
+  submitBtn.emit();
   await settled;
-  expect(calls.map((call) => call.path)).toEqual([
-    protocol.routes.session_preview,
-    protocol.routes.ticket_preview,
-    protocol.routes.ticket_preview,
+  expect(calls).toEqual([protocol.routes.session_preview, protocol.routes.session_submit]);
+  expect(payloadField.value).toBe("");
+  expect(hashCleared).toBe(true);
+  expect(submitBtn.disabled).toBe(true);
+  expect(statusSink.textContent).toContain("Sent securely");
+
+  // Verify the stored ciphertext decrypts cleanly with key and AAD.
+  const dumped = await dumpSession(session.name);
+  expect(dumped.state).toBe("submitted");
+  expect(dumped.envelope).toBeTypeOf("string");
+  const envObj = JSON.parse(dumped.envelope!) as { v: number; aead: string; nonce: string; ct: string };
+  expect(envObj.v).toBe(1);
+  expect(envObj.aead).toBe("aes-256-gcm");
+
+  const sessionHash = await sha256(decodeB64Url(session.capability)!);
+  const aadPrefix = utf8(protocol.envelope.name);
+  const aad = new Uint8Array(aadPrefix.length + 1 + 32);
+  aad.set(aadPrefix, 0);
+  aad[aadPrefix.length] = 0;
+  aad.set(sessionHash, aadPrefix.length + 1);
+  const aesKey = await crypto.subtle.importKey("raw", new Uint8Array(session.key), { name: "AES-GCM" }, false, [
+    "decrypt",
   ]);
-  expect(calls[2]?.body).toEqual({ v: protocol.version, ticket: pasted });
+  const plainBuf = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: new Uint8Array(decodeB64Url(envObj.nonce)!), additionalData: aad, tagLength: 128 },
+    aesKey,
+    new Uint8Array(decodeB64Url(envObj.ct)!),
+  );
+  expect(new TextDecoder().decode(plainBuf)).toBe(SHARE_URI);
+  expect(encodeHex(sessionHash)).toBe(session.name);
 
-  confirm.emit();
-  await settled;
-  const confirmCall = calls.filter((call) => call.path === protocol.routes.ticket_confirm);
-  expect(confirmCall).toHaveLength(1);
-  expect(confirmCall[0]?.body.confirm).toBe(true);
-  expect(confirmCall[0]?.body.ticket).toBe(pasted);
-  expect(confirmCall[0]?.body.session_capability).toBe(capability);
-  expect(fingerprintSink.textContent).toBe("abcd-ef01-2345-6789");
-  expect(status.textContent).toBe("bound");
-});
+  // Confirm sealPayload helper also produces valid envelope.
+  const sealed = await sealPayload(parsed!, "vless://test");
+  expect(JSON.parse(sealed).aead).toBe("aes-256-gcm");
 
-it("preview does not bind and confirm true does", async () => {
-  const who = await receiver();
-  const session = await openSession("phsess", who);
-  const opened = await openTicket("phtkt");
-  const before = await dumpTicket(opened.name);
-  const calls: { path: string; body: Record<string, unknown> }[] = [];
-  const transport: PagePost = async (path, body) => {
-    calls.push({ path, body });
-    const response = await post(path, body);
-    expect(response.text).not.toContain(CIPHERTEXT);
-    expect(response.text).not.toContain(PASSPHRASE);
-    expect(response.text).not.toContain(SHARE_URI);
-    expect(response.text).not.toContain(opened.ticket);
-    return response.json;
-  };
-  const sessionBody = await transport(protocol.routes.session_preview, {
-    v: protocol.version,
-    session_capability: session.capability,
-  });
-  expect(sessionBody.fingerprint).toBe(await fingerprint(who.raw));
-  const preview = await previewTicketText(transport, `${protocol.qr.ticket_prefix}${opened.ticket}`);
-  expect(preview?.state).toBe("open");
-  expect(calls.map((call) => call.path)).toEqual([protocol.routes.session_preview, protocol.routes.ticket_preview]);
-  expect(await dumpTicket(opened.name)).toEqual(before);
-
-  const confirmed = await confirmTicket(transport, {
-    ticket: opened.ticket,
-    sessionCapability: session.capability,
-    pubkey: String(sessionBody.pubkey),
-  });
-  expect(confirmed.state).toBe("bound");
-  expect(confirmed.fingerprint).toBe(sessionBody.fingerprint);
-  expect(confirmed.envelope).toBeUndefined();
-  const confirmCall = calls.find((call) => call.path === protocol.routes.ticket_confirm);
-  expect(confirmCall?.body.confirm).toBe(true);
-  const after = await dumpTicket(opened.name);
-  expect(after.state).toBe("bound");
-  expect(after.envelope).toBe(opened.envelope);
-
+  // Served assets check.
   const script = await SELF.fetch(`${ORIGIN}/page.js`);
   expect(script.status).toBe(200);
   expect(await script.text()).not.toContain("decrypt");
+  const css = await SELF.fetch(`${ORIGIN}/p.css`);
+  expect(css.status).toBe(200);
   const decoder = await SELF.fetch(`${ORIGIN}/jsQR.js`);
   expect(decoder.status).toBe(200);
 });

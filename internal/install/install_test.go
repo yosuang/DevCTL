@@ -110,7 +110,7 @@ func TestRunInstallMihomoAndPi(t *testing.T) {
 	if resM.SHA256 != mihomoSum || !strings.Contains(out.String(), "(verified)") {
 		t.Fatalf("unexpected mihomo result: %+v, out=%q", resM, out.String())
 	}
-	gotM, err := os.ReadFile(filepath.Join(cfgDir, "bin", "mihomo"))
+	gotM, err := os.ReadFile(filepath.Join(cfgDir, "apps", "mihomo"))
 	if err != nil || string(gotM) != "mihomo-binary" {
 		t.Fatalf("installed mihomo = %q, %v", gotM, err)
 	}
@@ -131,7 +131,7 @@ func TestRunInstallMihomoAndPi(t *testing.T) {
 	if resP.SHA256 != piSum {
 		t.Fatalf("unexpected pi result: %+v", resP)
 	}
-	gotP, err := os.ReadFile(filepath.Join(cfgDir, "bin", "pi"))
+	gotP, err := os.ReadFile(filepath.Join(cfgDir, "apps", "pi"))
 	if err != nil || string(gotP) != "pi-binary" {
 		t.Fatalf("installed pi = %q, %v", gotP, err)
 	}
@@ -150,7 +150,7 @@ func TestRunInstallMihomoAndPi(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("install mihomo windows failed: %v", err)
 	}
-	gotWin, err := os.ReadFile(filepath.Join(cfgDir, "bin", "mihomo.exe"))
+	gotWin, err := os.ReadFile(filepath.Join(cfgDir, "apps", "mihomo.exe"))
 	if err != nil || string(gotWin) != "win-mihomo" {
 		t.Fatalf("installed win mihomo = %q, %v", gotWin, err)
 	}
@@ -247,6 +247,137 @@ func TestRunInstallResumesViaOptionBCache(t *testing.T) {
 	cacheEntries, err := os.ReadDir(filepath.Join(cfgDir, "cache", "downloads"))
 	if err != nil || len(cacheEntries) != 0 {
 		t.Fatalf("expected empty download cache after completion, got %v, err=%v", cacheEntries, err)
+	}
+}
+
+func TestEnsureAppAndDownloadData(t *testing.T) {
+	mihomoGz := gzipBytes(t, []byte("mihomo-bin"))
+	mihomoSum := sha256Hex(mihomoGz)
+	tmplBody := []byte("mode: rule\nproxies: []\n")
+	tmplSum := sha256Hex(tmplBody)
+	mrsBody := []byte("mrs-bytes")
+	mrsSum := sha256Hex(mrsBody)
+
+	var mihomoHits, dataHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/artifacts/mihomo":
+			mihomoHits++
+			_ = json.NewEncoder(w).Encode(artifact.Detail{
+				Name:   "mihomo",
+				Source: "manifest",
+				Type:   artifact.TypeApp,
+				Latest: "v1.19.34",
+				Versions: []artifact.Version{{
+					Version: "v1.19.34",
+					Files: []artifact.File{{
+						Name:        "mihomo-linux-amd64-v1.19.34.gz",
+						Size:        int64(len(mihomoGz)),
+						OS:          "linux",
+						Arch:        "amd64",
+						DownloadURL: "/artifacts/mihomo/v1.19.34/mihomo-linux-amd64-v1.19.34.gz",
+						SHA256:      mihomoSum,
+					}},
+				}},
+			})
+		case "/artifacts/mihomo/v1.19.34/mihomo-linux-amd64-v1.19.34.gz":
+			_, _ = w.Write(mihomoGz)
+		case "/artifacts/mihomo-cfg":
+			dataHits++
+			_ = json.NewEncoder(w).Encode(artifact.Detail{
+				Name:   "mihomo-cfg",
+				Source: "manifest",
+				Type:   artifact.TypeData,
+				Latest: "v2026.11.30",
+				Versions: []artifact.Version{{
+					Version: "v2026.11.30",
+					Files: []artifact.File{
+						{
+							Name:        "config.template.yaml",
+							Size:        int64(len(tmplBody)),
+							DownloadURL: "/artifacts/mihomo-cfg/v2026.11.30/config.template.yaml",
+							SHA256:      tmplSum,
+						},
+						{
+							Name:        "cn-domain.mrs",
+							Size:        int64(len(mrsBody)),
+							DownloadURL: "/artifacts/mihomo-cfg/v2026.11.30/cn-domain.mrs",
+							SHA256:      mrsSum,
+						},
+					},
+				}},
+			})
+		case "/artifacts/mihomo-cfg/v2026.11.30/config.template.yaml":
+			_, _ = w.Write(tmplBody)
+		case "/artifacts/mihomo-cfg/v2026.11.30/cn-domain.mrs":
+			_, _ = w.Write(mrsBody)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfgDir := t.TempDir()
+	binPath, err := EnsureApp(t.Context(), Options{
+		Coordinator: srv.URL,
+		ConfigDir:   cfgDir,
+		Tool:        "mihomo",
+		GOOS:        "linux",
+		GOARCH:      "amd64",
+		HTTPClient:  srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("EnsureApp first call failed: %v", err)
+	}
+	if binPath != filepath.Join(cfgDir, "apps", "mihomo") || mihomoHits != 1 {
+		t.Fatalf("EnsureApp = %q, hits=%d", binPath, mihomoHits)
+	}
+	// Second call finds installed binary without hitting coordinator.
+	binPath2, err := EnsureApp(t.Context(), Options{
+		Coordinator: srv.URL,
+		ConfigDir:   cfgDir,
+		Tool:        "mihomo",
+		GOOS:        "linux",
+		GOARCH:      "amd64",
+		HTTPClient:  srv.Client(),
+	})
+	if err != nil || binPath2 != binPath || mihomoHits != 1 {
+		t.Fatalf("EnsureApp second call = (%q, %v), hits=%d", binPath2, err, mihomoHits)
+	}
+
+	// DownloadData installs loose files to DestDir and skips already-matching files.
+	destDir := filepath.Join(cfgDir, "persist", "mihomo")
+	res, err := DownloadData(t.Context(), DataOptions{
+		Coordinator: srv.URL,
+		ConfigDir:   cfgDir,
+		Artifact:    "mihomo-cfg",
+		DestDir:     destDir,
+		HTTPClient:  srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("DownloadData failed: %v", err)
+	}
+	if len(res.Files) != 2 || dataHits != 1 {
+		t.Fatalf("DownloadData res = %+v, hits=%d", res, dataHits)
+	}
+	gotTmpl, err := os.ReadFile(filepath.Join(destDir, "config.template.yaml"))
+	if err != nil || !bytes.Equal(gotTmpl, tmplBody) {
+		t.Fatalf("template mismatch: %q, %v", gotTmpl, err)
+	}
+	gotMrs, err := os.ReadFile(filepath.Join(destDir, "cn-domain.mrs"))
+	if err != nil || !bytes.Equal(gotMrs, mrsBody) {
+		t.Fatalf("mrs mismatch: %q, %v", gotMrs, err)
+	}
+
+	// Wrong type rejected.
+	if _, err := DownloadData(t.Context(), DataOptions{
+		Coordinator: srv.URL,
+		ConfigDir:   cfgDir,
+		Artifact:    "mihomo",
+		DestDir:     destDir,
+		HTTPClient:  srv.Client(),
+	}); err == nil || !strings.Contains(err.Error(), "expected \"data\"") {
+		t.Fatalf("expected type mismatch error, got %v", err)
 	}
 }
 

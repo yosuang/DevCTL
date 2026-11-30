@@ -22,28 +22,30 @@ var coordinatorIDNA = idna.New(
 	idna.CheckJoiners(true),
 )
 
-// parseCoordinator checks the coordinator origin.
+// parseCoordinator checks the coordinator origin and returns the parsed base URL,
+// the canonical signed origin (with explicit port matching Cloudflare Worker's originFromUrl),
+// and the human-friendly page origin (omitting default ports 443 and 80).
 // http is allowed only for localhost, 127.0.0.1, and ::1.
-// There is no default origin.
-func parseCoordinator(raw string) (*url.URL, string, error) {
+func parseCoordinator(raw string) (*url.URL, string, string, error) {
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Host == "" || parsed.Opaque != "" || parsed.User != nil {
-		return nil, "", serverCode("bad_request", "coordinator url is not allowed")
+		return nil, "", "", serverCode("bad_request", "coordinator url is not allowed")
 	}
 	if parsed.Scheme != "https" && parsed.Scheme != "http" {
-		return nil, "", serverCode("bad_request", "coordinator url is not allowed")
+		return nil, "", "", serverCode("bad_request", "coordinator url is not allowed")
 	}
 	if parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
-		return nil, "", serverCode("bad_request", "coordinator url is not allowed")
+		return nil, "", "", serverCode("bad_request", "coordinator url is not allowed")
 	}
 	host, err := canonicalHost(parsed.Hostname())
 	if err != nil || host == "" || strings.Contains(host, "%") {
-		return nil, "", serverCode("bad_request", "coordinator url is not allowed")
+		return nil, "", "", serverCode("bad_request", "coordinator url is not allowed")
 	}
 	if parsed.Scheme == "http" && !loopbackHost(host) {
-		return nil, "", serverCode("bad_request", "coordinator url is not allowed")
+		return nil, "", "", serverCode("bad_request", "coordinator url is not allowed")
 	}
-	port := parsed.Port()
+	explicitPort := parsed.Port()
+	port := explicitPort
 	if port == "" {
 		if parsed.Scheme == "https" {
 			port = "443"
@@ -51,10 +53,18 @@ func parseCoordinator(raw string) (*url.URL, string, error) {
 			port = "80"
 		}
 	} else if !allowedPort(port) {
-		return nil, "", serverCode("bad_request", "coordinator url is not allowed")
+		return nil, "", "", serverCode("bad_request", "coordinator url is not allowed")
 	}
 	base := &url.URL{Scheme: parsed.Scheme, Host: net.JoinHostPort(host, port)}
-	return base, base.String(), nil
+	pageHost := host
+	if strings.Contains(pageHost, ":") {
+		pageHost = "[" + pageHost + "]"
+	}
+	if (parsed.Scheme == "https" && port != "443") || (parsed.Scheme == "http" && port != "80") {
+		pageHost = net.JoinHostPort(host, port)
+	}
+	pageOrigin := parsed.Scheme + "://" + pageHost
+	return base, base.String(), pageOrigin, nil
 }
 
 // canonicalHost returns the host a URL parser will put in request.url.

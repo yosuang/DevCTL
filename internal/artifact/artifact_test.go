@@ -68,18 +68,28 @@ func TestClientManifestOnlyAndDownload(t *testing.T) {
 		switch r.URL.Path {
 		case "/artifacts":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"source":"manifest","items":[{"name":"pi","href":"/artifacts/pi","latest":"v1.7.0"}]}`))
+			_, _ = w.Write([]byte(`{"source":"manifest","items":[{"name":"pi","href":"/artifacts/pi","latest":"v1.7.0","type":"app"},{"name":"mihomo-cfg","href":"/artifacts/mihomo-cfg","latest":"v1","type":"data"}]}`))
 		case "/artifacts/pi":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{
 				"name":"pi",
 				"source":"manifest",
+				"type":"app",
 				"latest":"v1.7.0",
 				"versions":[
 					{"version":"v1.7.0","files":[
 						{"name":"pi-darwin-arm64.tar.gz","size":21,"sha256":"` + hexSum + `","os":"darwin","arch":"arm64","download_url":"/artifacts/pi/v1.7.0/pi-darwin-arm64.tar.gz"}
 					]}
 				]
+			}`))
+		case "/artifacts/mihomo-cfg":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"name":"mihomo-cfg",
+				"source":"manifest",
+				"type":"data",
+				"latest":"v1",
+				"versions":[{"version":"v1","files":[{"name":"cn-domain.mrs","size":3,"sha256":"` + hexSum + `","download_url":"/artifacts/mihomo-cfg/v1/cn-domain.mrs"}]}]
 			}`))
 		case "/artifacts/legacy":
 			w.Header().Set("Content-Type", "application/json")
@@ -98,12 +108,19 @@ func TestClientManifestOnlyAndDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	idx, err := client.List(context.Background())
-	if err != nil || len(idx.Items) != 1 || idx.Items[0].Latest != "v1.7.0" {
+	if err != nil || len(idx.Items) != 2 || idx.Items[0].Latest != "v1.7.0" || idx.Items[0].Type != TypeApp || idx.Items[1].Type != TypeData {
 		t.Fatalf("List: %+v, %v", idx, err)
 	}
 	detail, err := client.Detail(context.Background(), "pi")
-	if err != nil || detail.Latest != "v1.7.0" {
+	if err != nil || detail.Latest != "v1.7.0" || detail.ArtifactType() != TypeApp {
 		t.Fatalf("Detail: %+v, %v", detail, err)
+	}
+	dataDetail, err := client.Detail(context.Background(), "mihomo-cfg")
+	if err != nil || dataDetail.ArtifactType() != TypeData {
+		t.Fatalf("dataDetail: %+v, %v", dataDetail, err)
+	}
+	if (&Detail{}).ArtifactType() != TypeApp {
+		t.Fatal("default ArtifactType should be app")
 	}
 	if _, err := client.Detail(context.Background(), "legacy"); err == nil {
 		t.Fatal("expected non-manifest source to fail")

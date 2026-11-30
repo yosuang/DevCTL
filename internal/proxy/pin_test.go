@@ -17,14 +17,6 @@ func TestPinSHA256MatchesLeafHash(t *testing.T) {
 	// #given a certificate and the SHA-256 of its DER
 	// #when colon and hyphen forms are written into the runtime config
 	// #then the emitted fingerprint is the lowercase hex both verifiers accept
-	//
-	// Hysteria normalizeCertHash lowercases and strips ":" and "-", then
-	// compares that string with hex(SHA-256(leaf DER)).
-	// https://github.com/apernet/hysteria/blob/master/app/cmd/client.go
-	//
-	// Mihomo NewFingerprintVerifier trims space, strips ":" only, hex-decodes
-	// 32 bytes, and compares those bytes with SHA-256(cert.Raw).
-	// https://github.com/MetaCubeX/mihomo/blob/Meta/component/ca/fingerprint.go
 	cert := newCert(t)
 	other := newCert(t)
 	sum := sha256.Sum256(cert.Raw)
@@ -38,11 +30,19 @@ func TestPinSHA256MatchesLeafHash(t *testing.T) {
 		t.Fatal("fingerprint fixture")
 	}
 	for _, input := range []string{pin, colon, hyphen} {
-		body, err := renderURI("hysteria2://example-auth-not-a-secret@192.0.2.1/?pinSHA256=" + input)
+		nodes, err := ParseNodeInput([]byte("hysteria2://example-auth-not-a-secret@192.0.2.1:443/?pinSHA256=" + input))
 		if err != nil {
 			t.Fatal(err)
 		}
-		item := proxyItem(t, assertSafeConfig(t, body, 1080))
+		merged, err := MergeTemplate([]byte("mode: rule\n"), nodes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := PrepareRuntimeConfig(merged, 7890, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		item := proxyItem(t, assertSafeConfig(t, body, 7890))
 		got, _ := item["fingerprint"].(string)
 		if got != pin || strings.ContainsAny(got, ":-") {
 			t.Fatal("emitted fingerprint")

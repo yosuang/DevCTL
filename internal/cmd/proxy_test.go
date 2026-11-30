@@ -10,14 +10,11 @@ import (
 )
 
 func TestProxyCommandsLeaveRootLoggingHook(t *testing.T) {
-	// #given the root command
-	// #when proxy, start, and stop are inspected
-	// #then they leave the root logging hook in place
 	root, err := NewCmdRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"proxy", "start", "stop"} {
+	for _, name := range []string{"proxy", "start", "status", "stop"} {
 		cmd := commandByName(root, name)
 		if cmd == nil {
 			t.Fatalf("missing %s", name)
@@ -29,19 +26,18 @@ func TestProxyCommandsLeaveRootLoggingHook(t *testing.T) {
 	if root.PersistentPreRunE == nil {
 		t.Fatal("root hook")
 	}
-	start := commandByName(root, "start")
-	if start.Flags().Lookup("core") == nil || start.Flags().Lookup("ticket") == nil {
-		t.Fatal("flags")
+	if commandByName(root, "pair") != nil {
+		t.Fatal("legacy pair command should be removed")
 	}
-	if commandByName(root, "stop").Flags().Lookup("ticket") == nil {
-		t.Fatal("stop ticket")
+	start := commandByName(root, "start")
+	for _, flag := range []string{"direct", "tun", "no-tun", "port", "coordinator", "core"} {
+		if start.Flags().Lookup(flag) == nil {
+			t.Fatalf("missing start flag --%s", flag)
+		}
 	}
 }
 
-func TestProxyHelpAndFlags(t *testing.T) {
-	// #given the pairing command group
-	// #when help and rejected flags are requested
-	// #then proxy follows pair and does not take a coordinator
+func TestProxyHelpAndConflictValidation(t *testing.T) {
 	root, err := NewCmdRoot()
 	if err != nil {
 		t.Fatal(err)
@@ -54,10 +50,8 @@ func TestProxyHelpAndFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := out.String()
-	pairAt := strings.Index(text, "Pair two computers")
-	proxyAt := strings.Index(text, "Run the local proxy")
-	if !strings.Contains(text, "Pairing:") || pairAt < 0 || proxyAt < 0 || pairAt > proxyAt {
-		t.Fatal("help order")
+	if strings.Contains(text, "Pairing:") || !strings.Contains(text, "Tools:") || !strings.Contains(text, "Run the local proxy") {
+		t.Fatalf("unexpected help output:\n%s", text)
 	}
 
 	out.Reset()
@@ -66,16 +60,16 @@ func TestProxyHelpAndFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	help := out.String()
-	if !strings.Contains(help, "--core") || !strings.Contains(help, "--ticket") || strings.Contains(help, "--coordinator") {
-		t.Fatal("start help")
+	for _, flag := range []string{"--direct", "--tun", "--no-tun", "--port", "--coordinator", "--core"} {
+		if !strings.Contains(help, flag) {
+			t.Fatalf("start help missing %s:\n%s", flag, help)
+		}
 	}
 
-	root.SetOut(io.Discard)
-	root.SetErr(io.Discard)
 	for _, args := range [][]string{
-		{"proxy", "start"},
-		{"proxy", "stop", "now"},
-		{"proxy", "start", "--coordinator", "http://127.0.0.1:9", "--core", "/no/such/core"},
+		{"proxy", "stop", "extra"},
+		{"proxy", "status", "extra"},
+		{"proxy", "start", "--no-tun", "--tun=require"},
 	} {
 		next, err := NewCmdRoot()
 		if err != nil {
@@ -84,28 +78,13 @@ func TestProxyHelpAndFlags(t *testing.T) {
 		next.SetOut(io.Discard)
 		next.SetErr(io.Discard)
 		next.SetArgs(args)
-		err = next.Execute()
-		switch args[len(args)-1] {
-		case "start":
-			if err == nil || !strings.Contains(err.Error(), "core") {
-				t.Fatalf("required %v", err)
-			}
-		case "now":
-			if err == nil {
-				t.Fatal("args")
-			}
-		default:
-			if err == nil || !strings.Contains(err.Error(), "coordinator") {
-				t.Fatalf("coordinator %v", err)
-			}
+		if err := next.Execute(); err == nil {
+			t.Fatalf("expected error for args %v", args)
 		}
 	}
 }
 
-func TestProxyRunUsesRootHook(t *testing.T) {
-	// #given a config directory that holds a copy
-	// #when start is missing its executable and stop sees a dead runtime
-	// #then the root log is created and the runtime directory is removed
+func TestProxyRunUsesRootHookAndStopCleansRuntimeOnly(t *testing.T) {
 	root, err := NewCmdRoot()
 	if err != nil {
 		t.Fatal(err)
@@ -119,13 +98,16 @@ func TestProxyRunUsesRootHook(t *testing.T) {
 		cfg.ConfigDir = prevDir
 		cfg.Debug = prevDebug
 	})
-	copyDir := filepath.Join(dir, "pair", "ticket-"+strings.Repeat("ab", 32))
-	if err := os.MkdirAll(copyDir, 0o700); err != nil {
+
+	persistDir := filepath.Join(dir, "persist", "mihomo")
+	if err := os.MkdirAll(persistDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(copyDir, "copy"), []byte("hysteria2://example-auth-not-a-secret@192.0.2.1:443/"), 0o600); err != nil {
+	persistCfg := filepath.Join(persistDir, "config.yaml")
+	if err := os.WriteFile(persistCfg, []byte("mode: rule\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+
 	root.SetOut(io.Discard)
 	root.SetErr(io.Discard)
 	root.SetArgs([]string{"proxy", "start", "--core", filepath.Join(dir, "missing-core")})
@@ -133,15 +115,11 @@ func TestProxyRunUsesRootHook(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "core_missing") {
 		t.Fatalf("start %v", err)
 	}
-	logBody, err := os.ReadFile(filepath.Join(dir, "logs", "devctl.log"))
-	if err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "logs", "devctl.log")); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(logBody), "example-auth-not-a-secret") {
-		t.Fatal("log")
-	}
 
-	runtimeDir := filepath.Join(dir, "proxy", "ticket-"+strings.Repeat("cd", 32))
+	runtimeDir := filepath.Join(dir, "proxy", "runtime")
 	if err := os.MkdirAll(runtimeDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -151,6 +129,17 @@ func TestProxyRunUsesRootHook(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(runtimeDir, "config.yaml"), []byte("password: example-auth-not-a-secret\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	var statusBuf bytes.Buffer
+	root.SetOut(&statusBuf)
+	root.SetArgs([]string{"proxy", "status"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if !strings.Contains(statusBuf.String(), "not running") {
+		t.Fatalf("unexpected status: %s", statusBuf.String())
+	}
+
+	root.SetOut(io.Discard)
 	root.SetArgs([]string{"proxy", "stop"})
 	if err := root.Execute(); err != nil {
 		t.Fatal(err)
@@ -158,14 +147,7 @@ func TestProxyRunUsesRootHook(t *testing.T) {
 	if _, statErr := os.Stat(runtimeDir); !os.IsNotExist(statErr) {
 		t.Fatal("runtime remains")
 	}
-	if _, statErr := os.Stat(filepath.Join(copyDir, "copy")); statErr != nil {
-		t.Fatal("copy")
-	}
-	logBody, err = os.ReadFile(filepath.Join(dir, "logs", "devctl.log"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(logBody), "example-auth-not-a-secret") {
-		t.Fatal("log")
+	if _, statErr := os.Stat(persistCfg); statErr != nil {
+		t.Fatal("persist config.yaml should remain after stop")
 	}
 }

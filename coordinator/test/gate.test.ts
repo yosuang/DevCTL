@@ -1,15 +1,16 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
 import { encodeB64Url, encodeHex, sha256 } from "../src/bytes";
-import { protocol } from "../src/protocol";
 import { admit, shardObjectName, sourceObjectName, windowId } from "../src/gate";
+import { protocol } from "../src/protocol";
 import {
   CIPHERTEXT,
-  PASSPHRASE,
+  ORIGIN,
   SHARE_URI,
-  dumpTicket,
+  dumpSession,
   exampleBytes,
-  exampleEnvelope,
+  receiver,
+  signedHello,
 } from "./support";
 
 it("the fourth admit is rate limited and stores no ciphertext", async () => {
@@ -42,12 +43,11 @@ it("the fourth admit is rate limited and stores no ciphertext", async () => {
   );
   expect(stored.columns).toEqual(["id", "expires_at", "ticket_hash", "window"]);
   expect(stored.text).not.toContain(CIPHERTEXT);
-  expect(stored.text).not.toContain(PASSPHRASE);
   expect(stored.text).not.toContain(SHARE_URI);
   expect(stored.text).not.toContain("argon2id");
 });
 
-it("one grant cannot bind a second ticket", async () => {
+it("one grant cannot admit a second session", async () => {
   const source = "192.0.2.251";
   const name = await sourceObjectName(source);
   const gate = env.GATE.getByName(name);
@@ -60,18 +60,21 @@ it("one grant cannot bind a second ticket", async () => {
   expect(await gate.consume(grant.id, second)).toBe(false);
   expect(await gate.consume(grant.id, first)).toBe(true);
 
-  const secret = exampleBytes("gtick2");
-  const ticketName = encodeHex(await sha256(secret));
-  const created = await env.TICKET.getByName(ticketName).create({
-    ticket: encodeB64Url(secret),
-    issuer_capability: encodeB64Url(exampleBytes("gtick2i")),
-    envelope: exampleEnvelope(),
+  const who = await receiver();
+  const secret = exampleBytes("gsess2");
+  const sessName = encodeHex(await sha256(secret));
+  const created = await env.SESSION.getByName(sessName).hello({
+    sessionHash: sessName,
+    pubkey: who.b64,
+    signature: await signedHello(who, sessName),
+    origin: ORIGIN,
     grant_id: grant.id,
     grant_source: name,
   });
   expect(created.error).toBe("unauthorized");
-  expect((await dumpTicket(ticketName)).state).toBeNull();
-  expect((await dumpTicket(ticketName)).alarm).toBeNull();
+  expect((await dumpSession(sessName)).state).toBeNull();
+  expect((await dumpSession(sessName)).alarm).toBeNull();
+  expect(encodeB64Url(secret).length).toBeGreaterThan(0);
 });
 
 it("a refund from the previous window does not admit above the shard cap", async () => {

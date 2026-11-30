@@ -4,7 +4,9 @@ package install
 
 import (
 	"context"
+	"crypto/sha256"
 	"devctl/internal/artifact"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -37,7 +39,7 @@ type Result struct {
 	SHA256   string
 }
 
-// Run downloads, verifies, extracts, and installs mihomo or pi into <ConfigDir>/bin.
+// Run downloads, verifies, extracts, and installs mihomo or pi into <ConfigDir>/apps.
 func Run(ctx context.Context, opts Options) (*Result, error) {
 	tool := strings.ToLower(strings.TrimSpace(opts.Tool))
 	if tool != "mihomo" && tool != "pi" {
@@ -62,6 +64,9 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	detail, err := client.Detail(ctx, tool)
 	if err != nil {
 		return nil, err
+	}
+	if detail.ArtifactType() != artifact.TypeApp {
+		return nil, fmt.Errorf("artifact %q has type %q, expected %q", tool, detail.ArtifactType(), artifact.TypeApp)
 	}
 	ver, err := artifact.SelectVersion(detail, opts.Version)
 	if err != nil {
@@ -107,7 +112,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		return nil, err
 	}
 
-	destBin := filepath.Join(opts.ConfigDir, "bin", singleBin)
+	destBin := filepath.Join(opts.ConfigDir, "apps", singleBin)
 	if err := placeInstalled(extracted, extractDir, binPath, destBin, opts.ConfigDir, tool, ver.Version, goos); err != nil {
 		return nil, err
 	}
@@ -121,6 +126,166 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 	writeSummary(opts.Out, opts.ConfigDir, res)
 	return res, nil
+}
+
+// EnsureApp returns the installed app binary path under <ConfigDir>/apps,
+// installing it from the Artifact Gateway if missing or not executable.
+func EnsureApp(ctx context.Context, opts Options) (string, error) {
+	tool := strings.ToLower(strings.TrimSpace(opts.Tool))
+	if tool == "" {
+		return "", errors.New("tool name is required")
+	}
+	if opts.ConfigDir == "" {
+		return "", errors.New("config directory is required")
+	}
+	goos := opts.GOOS
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	destBin := filepath.Join(opts.ConfigDir, "apps", executableName(tool, goos))
+	if isInstalledApp(destBin, goos) {
+		return destBin, nil
+	}
+	res, err := Run(ctx, opts)
+	if err != nil {
+		return "", err
+	}
+	return res.Path, nil
+}
+
+func isInstalledApp(path, goos string) bool {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() || !info.Mode().IsRegular() {
+		return false
+	}
+	if goos == "windows" {
+		return true
+	}
+	return info.Mode().Perm()&0o111 != 0
+}
+
+// DataOptions configures downloading a data artifact's loose files into DestDir.
+type DataOptions struct {
+	Coordinator string
+	ConfigDir   string
+	Artifact    string
+	Version     string
+	DestDir     string
+	Out         io.Writer
+	HTTPClient  *http.Client
+}
+
+// DataResult describes completed data artifact file downloads.
+type DataResult struct {
+	Artifact string
+	Version  string
+	DestDir  string
+	Files    []string
+}
+
+// DownloadData verifies and installs all loose files from a type="data" artifact into DestDir.
+func DownloadData(ctx context.Context, opts DataOptions) (*DataResult, error) {
+	name := strings.TrimSpace(opts.Artifact)
+	if name == "" {
+		return nil, errors.New("artifact name is required")
+	}
+	destDir := strings.TrimSpace(opts.DestDir)
+	if destDir == "" {
+		return nil, errors.New("destination directory is required")
+	}
+
+	client, err := artifact.NewClient(opts.Coordinator, opts.HTTPClient)
+	if err != nil {
+		return nil, err
+	}
+	detail, err := client.Detail(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if detail.ArtifactType() != artifact.TypeData {
+		return nil, fmt.Errorf("artifact %q has type %q, expected %q", name, detail.ArtifactType(), artifact.TypeData)
+	}
+	ver, err := artifact.SelectVersion(detail, opts.Version)
+	if err != nil {
+		return nil, err
+	}
+	if len(ver.Files) == 0 {
+		return nil, fmt.Errorf("artifact %q version %q has no files", name, ver.Version)
+	}
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	tmpDir, err := os.MkdirTemp("", "devctl-data-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	var cacheDir string
+	if opts.ConfigDir != "" {
+		cacheDir = filepath.Join(opts.ConfigDir, "cache", "downloads")
+	}
+
+	installed := make([]string, 0, len(ver.Files))
+	for _, f := range ver.Files {
+		fileName := f.Name
+		if fileName == "" || fileName == "." || fileName == ".." ||
+			strings.ContainsAny(fileName, `/\`) || strings.Contains(fileName, "..") ||
+			strings.ContainsRune(fileName, '\x00') {
+			return nil, fmt.Errorf("unsafe artifact file name %q", fileName)
+		}
+		if !artifact.IsValidSHA256(f.SHA256) {
+			return nil, fmt.Errorf("artifact file %q missing valid sha256", fileName)
+		}
+		wantSHA := strings.ToLower(strings.TrimSpace(f.SHA256))
+		destPath := filepath.Join(destDir, fileName)
+		if fileMatchesSHA256(destPath, wantSHA) {
+			installed = append(installed, destPath)
+			continue
+		}
+
+		var resumePath string
+		if cacheDir != "" {
+			resumePath, _ = artifact.ResumePartPath(cacheDir, wantSHA)
+		}
+		tmpFile := filepath.Join(tmpDir, fileName)
+		if _, _, err := client.DownloadFile(ctx, f.DownloadURL, tmpFile, artifact.DownloadOptions{
+			ExpectedSHA256: wantSHA,
+			ExpectedSize:   f.Size,
+			ExpectedETag:   f.ETag,
+			ResumePath:     resumePath,
+		}); err != nil {
+			return nil, err
+		}
+		if err := artifact.AtomicInstallFile(tmpFile, destPath, 0o644); err != nil {
+			return nil, err
+		}
+		installed = append(installed, destPath)
+	}
+
+	if opts.Out != nil {
+		fmt.Fprintf(opts.Out, "installed %s %s -> %s (%d files)\n", name, ver.Version, destDir, len(installed))
+	}
+	return &DataResult{
+		Artifact: name,
+		Version:  ver.Version,
+		DestDir:  destDir,
+		Files:    installed,
+	}, nil
+}
+
+func fileMatchesSHA256(path, wantHex string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return false
+	}
+	return hex.EncodeToString(h.Sum(nil)) == wantHex
 }
 
 func executableName(tool, goos string) string {
@@ -214,9 +379,9 @@ func writeSummary(out io.Writer, configDir string, res *Result) {
 	fmt.Fprintf(out, "installed %s %s -> %s\n", res.Tool, res.Version, res.Path)
 	fmt.Fprintf(out, "sha256: %s (verified)\n", res.SHA256)
 
-	binDir := filepath.Join(configDir, "bin")
-	if !pathContains(os.Getenv("PATH"), binDir) {
-		fmt.Fprintf(out, "note: add %s to your PATH to run %s directly\n", binDir, res.Tool)
+	appsDir := filepath.Join(configDir, "apps")
+	if !pathContains(os.Getenv("PATH"), appsDir) {
+		fmt.Fprintf(out, "note: add %s to your PATH to run %s directly\n", appsDir, res.Tool)
 	}
 }
 

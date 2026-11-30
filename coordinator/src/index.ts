@@ -1,25 +1,13 @@
 import { handleArtifacts, WEB_CSP } from "./artifacts";
-import { finishConfirm, pageStatus } from "./bind";
 import { decodeB64Url, encodeHex, originFromUrl, sha256 } from "./bytes";
 import { admit, sourceKey } from "./gate";
+import { errorResponse, intField, jsonResponse, objectShape, readBody, textField } from "./http";
 import { handleInstallScript, isInstallScriptPath } from "./install";
-import {
-  boolField,
-  errorResponse,
-  intField,
-  jsonResponse,
-  objectShape,
-  oneOf,
-  readBody,
-  textField,
-} from "./http";
 import { logError, logResult, routeName } from "./log";
-import { errorStatus, protocol, type PageResult, type ServerError } from "./protocol";
-import type { TicketResult } from "./ticket";
+import { errorStatus, protocol, type ServerError } from "./protocol";
 
 export { CreateGate } from "./gate";
 export { SessionDO } from "./session";
-export { TicketDO } from "./ticket";
 
 interface Located {
   stubName: string;
@@ -31,48 +19,41 @@ async function locate(secret: string): Promise<Located | null> {
   return { stubName: encodeHex(await sha256(raw)) };
 }
 
-function hashName(value: string | null): string | null {
-  if (!value || !/^[0-9a-f]{64}$/.test(value)) return null;
-  return value;
+function isHex64(value: string): boolean {
+  return /^[0-9a-f]{64}$/.test(value);
 }
 
-function pageBody(result: PageResult): Response {
-  return jsonResponse(result, pageStatus(result));
-}
+async function sessionHello(request: Request, env: Env, origin: string, record: Record<string, unknown>): Promise<Response> {
+  const capability = textField(record, "session_capability");
+  const pubkey = textField(record, "pubkey");
+  const signature = textField(record, "signature");
+  const located = capability ? await locate(capability) : null;
+  if (!pubkey || !signature || !located) return errorResponse("bad_request");
 
-function ticketBody(result: TicketResult, includeEnvelope: boolean): Response {
-  const body: Record<string, unknown> = { v: protocol.version };
-  if (result.state) body.state = result.state;
-  if (result.expires_at !== undefined) body.expires_at = result.expires_at;
-  if (result.fingerprint) body.fingerprint = result.fingerprint;
-  if (result.nonce) body.nonce = result.nonce;
-  if (result.error) body.error = result.error;
-  else if (includeEnvelope && result.envelope !== undefined) body.envelope = result.envelope;
-  const status = result.error ? errorStatus(result.error) : protocol.http.success;
-  return jsonResponse(body, status);
-}
-
-async function createTicket(request: Request, env: Env, record: Record<string, unknown>): Promise<Response> {
-  const ticket = textField(record, "ticket");
-  const issuer = textField(record, "issuer_capability");
-  const envelope = textField(record, "envelope");
-  if (!ticket || !issuer || !envelope) return errorResponse("bad_request");
-  const located = await locate(ticket);
-  if (!located) return errorResponse("bad_request");
-  const stub = env.TICKET.getByName(located.stubName);
-  let result = await stub.create({ ticket, issuer_capability: issuer, envelope });
+  const stub = env.SESSION.getByName(located.stubName);
+  let result = await stub.hello({
+    sessionHash: located.stubName,
+    pubkey,
+    signature,
+    origin,
+  });
   if (result.error === "unauthorized") {
     const granted = await admit(env, sourceKey(request));
     if ("error" in granted) return errorResponse(granted.error);
-    result = await stub.create({
-      ticket,
-      issuer_capability: issuer,
-      envelope,
+    result = await stub.hello({
+      sessionHash: located.stubName,
+      pubkey,
+      signature,
+      origin,
       grant_id: granted.id,
       grant_source: granted.source_name,
     });
   }
-  return ticketBody(result, false);
+  const bodyOut: Record<string, unknown> = { v: protocol.version };
+  if (result.fingerprint) bodyOut.fingerprint = result.fingerprint;
+  if (result.expires_at !== undefined) bodyOut.expires_at = result.expires_at;
+  if (result.error) bodyOut.error = result.error;
+  return jsonResponse(bodyOut, result.error ? errorStatus(result.error) : protocol.http.success);
 }
 
 async function handlePost(request: Request, env: Env, url: URL): Promise<Response> {
@@ -86,123 +67,10 @@ async function handlePost(request: Request, env: Env, url: URL): Promise<Respons
     return errorResponse("bad_request");
   }
   const path = url.pathname;
-  if (path === protocol.routes.tickets) {
-    const shaped = objectShape(parsed, protocol.bodies.create);
-    if (!shaped.ok) return errorResponse(shaped.error);
-    return createTicket(request, env, shaped.value);
-  }
-  if (path === protocol.routes.ticket_preview) {
-    const shaped = objectShape(parsed, protocol.bodies.ticket_preview);
-    if (!shaped.ok) return errorResponse(shaped.error);
-    const ticket = textField(shaped.value, "ticket");
-    const located = ticket ? await locate(ticket) : null;
-    if (!located) return errorResponse("bad_request");
-    return ticketBody(await env.TICKET.getByName(located.stubName).preview(), false);
-  }
-  if (path === protocol.routes.ticket_challenge) {
-    const shaped = oneOf(parsed, [protocol.bodies.ticket_challenge, protocol.bodies.ticket_challenge_redeem]);
-    if (!shaped.ok) return errorResponse(shaped.error);
-    const ticketHash = hashName(textField(shaped.value, "ticket_hash"));
-    const purpose = textField(shaped.value, "purpose");
-    if (!ticketHash || !purpose) return errorResponse("bad_request");
-    return ticketBody(
-      await env.TICKET.getByName(ticketHash).challenge({
-        purpose,
-        pubkey: textField(shaped.value, "pubkey") ?? undefined,
-        signature: textField(shaped.value, "signature") ?? undefined,
-        origin,
-      }),
-      false,
-    );
-  }
-  if (path === protocol.routes.ticket_confirm) {
-    const shaped = objectShape(parsed, protocol.bodies.confirm);
-    if (!shaped.ok) return errorResponse(shaped.error);
-    const ticket = textField(shaped.value, "ticket");
-    const sessionCapability = textField(shaped.value, "session_capability");
-    const confirm = boolField(shaped.value, "confirm");
-    const nonce = textField(shaped.value, "nonce");
-    const digest = textField(shaped.value, "digest");
-    if (!ticket || !sessionCapability || confirm === null || nonce === null || digest === null) {
-      return errorResponse("bad_request");
-    }
-    return pageBody(await finishConfirm(env, { ticket, sessionCapability, confirm, nonce, digest }));
-  }
-  if (path === protocol.routes.ticket_status) {
-    const shaped = objectShape(parsed, protocol.bodies.status);
-    if (!shaped.ok) return errorResponse(shaped.error);
-    const ticket = textField(shaped.value, "ticket");
-    const issuer = textField(shaped.value, "issuer_capability");
-    const located = ticket ? await locate(ticket) : null;
-    if (!issuer || !located) return errorResponse("bad_request");
-    return ticketBody(await env.TICKET.getByName(located.stubName).status({ issuer_capability: issuer }), false);
-  }
-  if (path === protocol.routes.ticket_cancel) {
-    const shaped = objectShape(parsed, protocol.bodies.cancel);
-    if (!shaped.ok) return errorResponse(shaped.error);
-    const ticket = textField(shaped.value, "ticket");
-    const issuer = textField(shaped.value, "issuer_capability");
-    const nonce = textField(shaped.value, "nonce");
-    const digest = textField(shaped.value, "digest");
-    const located = ticket ? await locate(ticket) : null;
-    if (!issuer || !nonce || !digest || !located) return errorResponse("bad_request");
-    return ticketBody(
-      await env.TICKET.getByName(located.stubName).cancel({
-        issuer_capability: issuer,
-        nonce,
-        digest,
-      }),
-      false,
-    );
-  }
-  if (path === protocol.routes.ticket_read || path === protocol.routes.ticket_ack) {
-    const keys = path === protocol.routes.ticket_read ? protocol.bodies.read : protocol.bodies.ack;
-    const shaped = objectShape(parsed, keys);
-    if (!shaped.ok) return errorResponse(shaped.error);
-    const ticketHash = hashName(textField(shaped.value, "ticket_hash"));
-    const pubkey = textField(shaped.value, "pubkey");
-    const nonce = textField(shaped.value, "nonce");
-    const signature = textField(shaped.value, "signature");
-    const counter = intField(shaped.value, "counter");
-    if (!pubkey || !nonce || !signature || counter === null || !ticketHash) return errorResponse("bad_request");
-    const stub = env.TICKET.getByName(ticketHash);
-    const input = { pubkey, nonce, counter, signature, origin };
-    const result =
-      path === protocol.routes.ticket_read ? await stub.read(input) : await stub.ack(input);
-    return ticketBody(result, path === protocol.routes.ticket_read);
-  }
-  if (path === protocol.routes.session_challenge) {
-    const shaped = objectShape(parsed, protocol.bodies.session_challenge);
-    if (!shaped.ok) return errorResponse(shaped.error);
-    const capability = textField(shaped.value, "session_capability");
-    const purpose = textField(shaped.value, "purpose");
-    const located = capability ? await locate(capability) : null;
-    if (!purpose || !located) return errorResponse("bad_request");
-    return ticketBody(
-      await env.SESSION.getByName(located.stubName).challenge({ sessionHash: located.stubName, purpose }),
-      false,
-    );
-  }
   if (path === protocol.routes.session_hello) {
     const shaped = objectShape(parsed, protocol.bodies.hello);
     if (!shaped.ok) return errorResponse(shaped.error);
-    const capability = textField(shaped.value, "session_capability");
-    const pubkey = textField(shaped.value, "pubkey");
-    const nonce = textField(shaped.value, "nonce");
-    const signature = textField(shaped.value, "signature");
-    const located = capability ? await locate(capability) : null;
-    if (!pubkey || !nonce || !signature || !located) return errorResponse("bad_request");
-    const result = await env.SESSION.getByName(located.stubName).hello({
-      sessionHash: located.stubName,
-      pubkey,
-      nonce,
-      signature,
-      origin,
-    });
-    const bodyOut: Record<string, unknown> = { v: protocol.version };
-    if (result.fingerprint) bodyOut.fingerprint = result.fingerprint;
-    if (result.error) bodyOut.error = result.error;
-    return jsonResponse(bodyOut, result.error ? errorStatus(result.error) : protocol.http.success);
+    return sessionHello(request, env, origin, shaped.value);
   }
   if (path === protocol.routes.session_preview) {
     const shaped = objectShape(parsed, protocol.bodies.session_preview);
@@ -213,38 +81,100 @@ async function handlePost(request: Request, env: Env, url: URL): Promise<Respons
     const result = await env.SESSION.getByName(located.stubName).preview({ sessionHash: located.stubName });
     if (result.error) return errorResponse(result.error);
     return jsonResponse(
-      { v: protocol.version, fingerprint: result.fingerprint, pubkey: result.pubkey },
+      {
+        v: protocol.version,
+        state: result.state,
+        fingerprint: result.fingerprint,
+        expires_at: result.expires_at,
+        remaining_ms: result.remaining_ms,
+      },
       protocol.http.success,
     );
+  }
+  if (path === protocol.routes.session_submit) {
+    const shaped = objectShape(parsed, protocol.bodies.submit);
+    if (!shaped.ok) return errorResponse(shaped.error);
+    const capability = textField(shaped.value, "session_capability");
+    const envelope = textField(shaped.value, "envelope");
+    const located = capability ? await locate(capability) : null;
+    if (!envelope || !located) return errorResponse("bad_request");
+    const result = await env.SESSION.getByName(located.stubName).submit({
+      sessionHash: located.stubName,
+      envelope,
+    });
+    if (result.error) return errorResponse(result.error);
+    return jsonResponse({ v: protocol.version, state: result.state }, protocol.http.success);
   }
   if (path === protocol.routes.session_wait) {
     const shaped = objectShape(parsed, protocol.bodies.wait);
     if (!shaped.ok) return errorResponse(shaped.error);
     const capability = textField(shaped.value, "session_capability");
     const pubkey = textField(shaped.value, "pubkey");
-    const nonce = textField(shaped.value, "nonce");
     const signature = textField(shaped.value, "signature");
     const counter = intField(shaped.value, "counter");
     const located = capability ? await locate(capability) : null;
-    if (!pubkey || !nonce || !signature || counter === null || !located) return errorResponse("bad_request");
+    if (!pubkey || !signature || counter === null || !located) return errorResponse("bad_request");
     const result = await env.SESSION.getByName(located.stubName).wait({
       sessionHash: located.stubName,
       pubkey,
-      nonce,
       counter,
       signature,
       origin,
     });
     if (result.error) return errorResponse(result.error);
-    return jsonResponse({ v: protocol.version, hint: result.hint ?? null }, protocol.http.success);
+    const bodyOut: Record<string, unknown> = { v: protocol.version, state: result.state };
+    if (result.envelope !== undefined) bodyOut.envelope = result.envelope;
+    if (result.envelope_sha256 !== undefined) bodyOut.envelope_sha256 = result.envelope_sha256;
+    return jsonResponse(bodyOut, protocol.http.success);
+  }
+  if (path === protocol.routes.session_ack) {
+    const shaped = objectShape(parsed, protocol.bodies.ack);
+    if (!shaped.ok) return errorResponse(shaped.error);
+    const capability = textField(shaped.value, "session_capability");
+    const pubkey = textField(shaped.value, "pubkey");
+    const envelopeSha256 = textField(shaped.value, "envelope_sha256");
+    const signature = textField(shaped.value, "signature");
+    const counter = intField(shaped.value, "counter");
+    const located = capability ? await locate(capability) : null;
+    if (!pubkey || !envelopeSha256 || !isHex64(envelopeSha256) || !signature || counter === null || !located) {
+      return errorResponse("bad_request");
+    }
+    const result = await env.SESSION.getByName(located.stubName).ack({
+      sessionHash: located.stubName,
+      pubkey,
+      counter,
+      envelopeSha256,
+      signature,
+      origin,
+    });
+    if (result.error) return errorResponse(result.error);
+    return jsonResponse({ v: protocol.version, state: result.state }, protocol.http.success);
   }
   return errorResponse("bad_request", 404);
 }
 
 async function handleSocket(request: Request, env: Env): Promise<Response> {
   const hash = request.headers.get(protocol.session_header) ?? "";
-  if (!/^[0-9a-f]{64}$/.test(hash)) return errorResponse("unauthorized");
+  if (!isHex64(hash)) return errorResponse("unauthorized");
   return env.SESSION.getByName(hash).fetch(request);
+}
+
+async function serveHtmlAsset(request: Request, env: Env, path: string, allowCamera: boolean): Promise<Response> {
+  const assetReq = new Request(new URL(path, request.url), { method: request.method });
+  const assetRes = await env.ASSETS.fetch(assetReq);
+  const headers = new Headers(assetRes.headers);
+  headers.set("content-security-policy", WEB_CSP);
+  headers.set("x-content-type-options", "nosniff");
+  headers.set("x-frame-options", "DENY");
+  headers.set("referrer-policy", "no-referrer");
+  if (allowCamera) {
+    headers.set("cache-control", "no-store");
+    headers.set("permissions-policy", "camera=(self), microphone=(), geolocation=()");
+  }
+  return new Response(request.method === "HEAD" ? null : assetRes.body, {
+    status: assetRes.status,
+    headers,
+  });
 }
 
 export default {
@@ -279,16 +209,13 @@ export default {
       (request.method === "GET" || request.method === "HEAD") &&
       (url.pathname === "/" || url.pathname === "/index.html")
     ) {
-      const assetRes = await env.ASSETS.fetch(request);
-      const headers = new Headers(assetRes.headers);
-      headers.set("content-security-policy", WEB_CSP);
-      headers.set("x-content-type-options", "nosniff");
-      headers.set("x-frame-options", "DENY");
-      headers.set("referrer-policy", "no-referrer");
-      return new Response(request.method === "HEAD" ? null : assetRes.body, {
-        status: assetRes.status,
-        headers,
-      });
+      return serveHtmlAsset(request, env, "/index.html", false);
+    }
+    if (
+      (request.method === "GET" || request.method === "HEAD") &&
+      (url.pathname === protocol.routes.page || url.pathname === "/p.html")
+    ) {
+      return serveHtmlAsset(request, env, "/p.html", true);
     }
     if (request.method === "GET") {
       return env.ASSETS.fetch(request);

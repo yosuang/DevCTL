@@ -1,17 +1,16 @@
-// Opened from the receiver code fragment. A scanned or pasted dct1 ticket is previewed.
-// The Confirm control sends confirm: true.
+// Opened from the terminal QR fragment (#sc=...&k=...).
+// Encrypts the pasted or scanned configuration locally with AES-256-GCM and submits once.
 
 const VERSION = 1;
 const SESSION_PREVIEW = "/v1/sessions/preview";
-const TICKET_PREVIEW = "/v1/tickets/preview";
-const TICKET_CHALLENGE = "/v1/tickets/challenge";
-const TICKET_CONFIRM = "/v1/tickets/confirm";
-const FRAGMENT_KEY = "sc";
-const TICKET_PREFIX = "dct1.";
+const SESSION_SUBMIT = "/v1/sessions/submit";
+const SC_PARAM = "sc";
+const KEY_PARAM = "k";
 const CAPABILITY_BYTES = 32;
-const PUBKEY_BYTES = 32;
-const NONCE_BYTES = 32;
-const CONFIRM_SCOPE = "devctl-pair/confirm/v1";
+const KEY_BYTES = 32;
+const NONCE_BYTES = 12;
+const ENVELOPE_NAME = "devctl-pair-v1";
+const AEAD_NAME = "aes-256-gcm";
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 export type PagePost = (path: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
@@ -20,18 +19,28 @@ export interface TextSink {
   textContent: string | null;
 }
 
-export interface TicketField {
+export interface PayloadField {
   value: string;
   addEventListener(type: string, listener: () => void): void;
 }
 
-export interface ConfirmButton {
+export interface ActionButton {
   disabled: boolean;
+  textContent?: string | null;
   addEventListener(type: string, listener: () => void): void;
 }
 
-interface VideoBox {
+interface MediaTrack {
+  stop(): void;
+}
+
+interface MediaStreamLike {
+  getTracks?: () => MediaTrack[];
+}
+
+export interface VideoBox {
   srcObject: unknown;
+  hidden?: boolean;
   play(): Promise<void>;
   readyState: number;
   videoWidth: number;
@@ -65,19 +74,39 @@ interface CodeDetector {
 
 type QrFn = (data: Uint8Array, width: number, height: number) => { data: string } | null;
 
-interface SubtleDigest {
+interface SubtleCryptoLike {
   digest(algorithm: "SHA-256", data: Uint8Array): Promise<ArrayBuffer>;
+  importKey(
+    format: "raw",
+    keyData: Uint8Array,
+    algorithm: { name: "AES-GCM" },
+    extractable: boolean,
+    keyUsages: ("encrypt")[],
+  ): Promise<unknown>;
+  encrypt(
+    algorithm: { name: "AES-GCM"; iv: Uint8Array; additionalData: Uint8Array; tagLength: number },
+    key: unknown,
+    data: Uint8Array,
+  ): Promise<ArrayBuffer>;
+}
+
+export interface SessionParams {
+  sc: string;
+  scBytes: Uint8Array;
+  keyBytes: Uint8Array;
 }
 
 export interface PageMount {
   hash: string;
   fingerprint: TextSink;
+  countdown: TextSink;
   status: TextSink;
-  ticket: TicketField;
-  confirm: ConfirmButton;
+  payload: PayloadField;
+  scan: ActionButton | null;
+  submit: ActionButton;
   camera: VideoBox | null;
   post: PagePost;
-  watch?: (onText: (text: string) => void) => void;
+  clearHash?: () => void;
   onSettle?: (done: Promise<void>) => void;
 }
 
@@ -132,102 +161,74 @@ function decodeB64Url(value: string): Uint8Array | null {
   return Uint8Array.from(bytes);
 }
 
-function encodeHex(bytes: Uint8Array): string {
-  let out = "";
-  for (const byte of bytes) out += byte.toString(16).padStart(2, "0");
-  return out;
+function cryptoApi(): { subtle: SubtleCryptoLike; getRandomValues(arr: Uint8Array): Uint8Array } {
+  const host = (globalThis as {
+    crypto?: { subtle?: SubtleCryptoLike; getRandomValues?: (arr: Uint8Array) => Uint8Array };
+  }).crypto;
+  if (!host?.subtle || !host.getRandomValues) throw new Error("crypto");
+  return {
+    subtle: host.subtle,
+    getRandomValues: host.getRandomValues.bind(host),
+  };
 }
 
-function subtle(): SubtleDigest {
-  const cryptoHost = (globalThis as { crypto?: { subtle?: SubtleDigest } }).crypto;
-  if (!cryptoHost?.subtle) throw new Error("crypto");
-  return cryptoHost.subtle;
-}
-
-async function sha256(data: Uint8Array): Promise<Uint8Array> {
-  const copy = new Uint8Array(data);
-  return new Uint8Array(await subtle().digest("SHA-256", copy));
-}
-
-async function confirmDigestBytes(input: {
-  nonce: Uint8Array;
-  sessionHash: Uint8Array;
-  ticketHash: Uint8Array;
-  pubkey: Uint8Array;
-}): Promise<Uint8Array> {
-  return sha256(
-    concat([
-      utf8(CONFIRM_SCOPE),
-      new Uint8Array([0]),
-      input.nonce,
-      input.sessionHash,
-      input.ticketHash,
-      input.pubkey,
-      new Uint8Array([1]),
-    ]),
-  );
-}
-
-export function sessionCapabilityFromHash(hash: string): string | null {
+export function sessionParamsFromHash(hash: string): SessionParams | null {
   const body = hash.startsWith("#") ? hash.slice(1) : hash;
+  let sc = "";
+  let k = "";
   for (const part of body.split("&")) {
     const eq = part.indexOf("=");
-    if (eq < 0 || part.slice(0, eq) !== FRAGMENT_KEY) continue;
-    const value = part.slice(eq + 1);
-    const raw = decodeB64Url(value);
-    if (!raw || raw.length !== CAPABILITY_BYTES) return null;
-    return value;
+    if (eq < 0) continue;
+    const name = part.slice(0, eq);
+    const val = part.slice(eq + 1);
+    if (name === SC_PARAM) sc = val;
+    else if (name === KEY_PARAM) k = val;
   }
-  return null;
+  if (!sc || !k) return null;
+  const scBytes = decodeB64Url(sc);
+  const keyBytes = decodeB64Url(k);
+  if (!scBytes || scBytes.length !== CAPABILITY_BYTES || !keyBytes || keyBytes.length !== KEY_BYTES) {
+    return null;
+  }
+  return { sc, scBytes, keyBytes };
 }
 
-export function ticketFromText(text: string): string | null {
-  const trimmed = text.trim();
-  const at = trimmed.indexOf(TICKET_PREFIX);
-  if (at < 0) return null;
-  const token = trimmed.slice(at + TICKET_PREFIX.length).split(/[^A-Za-z0-9_-]/)[0] ?? "";
-  if (!token) return null;
-  const raw = decodeB64Url(token);
-  if (!raw || raw.length !== CAPABILITY_BYTES) return null;
-  return token;
+export async function sealPayload(params: SessionParams, plaintext: string): Promise<string> {
+  const cryptoHost = cryptoApi();
+  const plainBytes = utf8(plaintext);
+  const nonce = cryptoHost.getRandomValues(new Uint8Array(NONCE_BYTES));
+  const sessionHash = new Uint8Array(await cryptoHost.subtle.digest("SHA-256", new Uint8Array(params.scBytes)));
+  const aad = concat([utf8(ENVELOPE_NAME), new Uint8Array([0]), sessionHash]);
+  try {
+    const aesKey = await cryptoHost.subtle.importKey(
+      "raw",
+      new Uint8Array(params.keyBytes),
+      { name: "AES-GCM" },
+      false,
+      ["encrypt"],
+    );
+    const ctBuf = await cryptoHost.subtle.encrypt(
+      { name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 },
+      aesKey,
+      plainBytes,
+    );
+    return JSON.stringify({
+      v: VERSION,
+      aead: AEAD_NAME,
+      nonce: encodeB64Url(nonce),
+      ct: encodeB64Url(new Uint8Array(ctBuf)),
+    });
+  } finally {
+    plainBytes.fill(0);
+    aad.fill(0);
+  }
 }
 
-export async function previewTicketText(post: PagePost, text: string): Promise<Record<string, unknown> | null> {
-  const ticket = ticketFromText(text);
-  if (!ticket) return null;
-  return post(TICKET_PREVIEW, { v: VERSION, ticket });
-}
-
-export async function confirmTicket(
-  post: PagePost,
-  input: { ticket: string; sessionCapability: string; pubkey: string },
-): Promise<Record<string, unknown>> {
-  const ticketBytes = decodeB64Url(input.ticket);
-  const sessionBytes = decodeB64Url(input.sessionCapability);
-  const pubkey = decodeB64Url(input.pubkey);
-  if (!ticketBytes || ticketBytes.length !== CAPABILITY_BYTES) return { v: VERSION, error: "bad_request" };
-  if (!sessionBytes || sessionBytes.length !== CAPABILITY_BYTES) return { v: VERSION, error: "bad_request" };
-  if (!pubkey || pubkey.length !== PUBKEY_BYTES) return { v: VERSION, error: "bad_request" };
-  const ticketHash = await sha256(ticketBytes);
-  const sessionHash = await sha256(sessionBytes);
-  const challenge = await post(TICKET_CHALLENGE, {
-    v: VERSION,
-    ticket_hash: encodeHex(ticketHash),
-    purpose: "confirm",
-  });
-  const nonceText = challenge.nonce;
-  if (typeof nonceText !== "string") return challenge;
-  const nonce = decodeB64Url(nonceText);
-  if (!nonce || nonce.length !== NONCE_BYTES) return challenge;
-  const digest = encodeB64Url(await confirmDigestBytes({ nonce, sessionHash, ticketHash, pubkey }));
-  return post(TICKET_CONFIRM, {
-    v: VERSION,
-    ticket: input.ticket,
-    session_capability: input.sessionCapability,
-    confirm: true,
-    nonce: nonceText,
-    digest,
-  });
+function formatCountdown(ms: number): string {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
 function codeDetector(): CodeDetector | null {
@@ -255,140 +256,257 @@ function makeCanvas(): CanvasBox | null {
   return box as CanvasBox;
 }
 
-async function watchCamera(video: VideoBox, onText: (text: string) => void): Promise<void> {
-  const detector = codeDetector();
-  const decode = qrFn();
-  if (!detector && !decode) return;
-  const media = (globalThis as {
-    navigator?: {
-      mediaDevices?: {
-        getUserMedia?: (constraints: { video: { facingMode: string }; audio: false }) => Promise<unknown>;
-      };
-    };
-  }).navigator?.mediaDevices;
-  if (!media?.getUserMedia) return;
-  try {
-    video.srcObject = await media.getUserMedia({ video: { facingMode: "environment" }, audio: false });
-    await video.play();
-  } catch {
-    return;
+function stopVideoStream(video: VideoBox | null): void {
+  if (!video) return;
+  const stream = video.srcObject as MediaStreamLike | null;
+  if (stream && typeof stream.getTracks === "function") {
+    for (const track of stream.getTracks()) {
+      track.stop();
+    }
   }
-  const every = (globalThis as { setInterval?: (fn: () => void, ms: number) => number }).setInterval;
-  if (!every) return;
-  let canvas: CanvasBox | null = null;
-  let painter: Painter | null = null;
-  let busy = false;
-  every(() => {
-    if (busy || video.readyState < 2) return;
-    const width = video.videoWidth;
-    const height = video.videoHeight;
-    if (!width || !height) return;
-    if (detector) {
-      busy = true;
-      void detector.detect(video).then(
-        (hits) => {
-          busy = false;
-          const text = hits[0]?.rawValue;
-          if (text) onText(text);
-        },
-        () => {
-          busy = false;
-        },
-      );
+  video.srcObject = null;
+  if ("hidden" in video) video.hidden = true;
+}
+
+function createCameraScanner(video: VideoBox, onText: (text: string) => void, onError: (msg: string) => void): () => void {
+  let timerId = 0;
+  let active = false;
+
+  const stop = (): void => {
+    active = false;
+    if (timerId) {
+      const clear = (globalThis as { clearInterval?: (id: number) => void }).clearInterval;
+      clear?.(timerId);
+      timerId = 0;
+    }
+    stopVideoStream(video);
+  };
+
+  const start = async (): Promise<void> => {
+    const detector = codeDetector();
+    const decode = qrFn();
+    if (!detector && !decode) {
+      onError("QR scanning is not supported in this browser; paste the configuration instead.");
       return;
     }
-    if (!decode) return;
-    if (!canvas || !painter) {
-      canvas = makeCanvas();
-      painter = canvas?.getContext("2d") ?? null;
+    const media = (globalThis as {
+      navigator?: {
+        mediaDevices?: {
+          getUserMedia?: (constraints: { video: { facingMode: string }; audio: false }) => Promise<unknown>;
+        };
+      };
+    }).navigator?.mediaDevices;
+    if (!media?.getUserMedia) {
+      onError("Camera access is unavailable; paste the configuration instead.");
+      return;
     }
-    if (!canvas || !painter) return;
-    canvas.width = width;
-    canvas.height = height;
-    painter.drawImage(video, 0, 0);
-    const frame = painter.getImageData(0, 0, width, height);
-    const hit = decode(frame.data, frame.width, frame.height);
-    if (hit?.data) onText(hit.data);
-  }, 300);
+    try {
+      video.srcObject = await media.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+      if ("hidden" in video) video.hidden = false;
+      await video.play();
+    } catch {
+      stop();
+      onError("Camera permission was denied; paste the configuration instead.");
+      return;
+    }
+    const every = (globalThis as { setInterval?: (fn: () => void, ms: number) => number }).setInterval;
+    if (!every) {
+      stop();
+      return;
+    }
+    active = true;
+    let canvas: CanvasBox | null = null;
+    let painter: Painter | null = null;
+    let busy = false;
+    timerId = every(() => {
+      if (!active || busy || video.readyState < 2) return;
+      const width = video.videoWidth;
+      const height = video.videoHeight;
+      if (!width || !height) return;
+      if (detector) {
+        busy = true;
+        void detector.detect(video).then(
+          (hits) => {
+            busy = false;
+            const text = hits[0]?.rawValue;
+            if (text && active) {
+              stop();
+              onText(text);
+            }
+          },
+          () => {
+            busy = false;
+          },
+        );
+        return;
+      }
+      if (!decode) return;
+      if (!canvas || !painter) {
+        canvas = makeCanvas();
+        painter = canvas?.getContext("2d") ?? null;
+      }
+      if (!canvas || !painter) return;
+      canvas.width = width;
+      canvas.height = height;
+      painter.drawImage(video, 0, 0);
+      const frame = painter.getImageData(0, 0, width, height);
+      const hit = decode(frame.data, frame.width, frame.height);
+      if (hit?.data && active) {
+        stop();
+        onText(hit.data);
+      }
+    }, 250);
+  };
+
+  return () => {
+    if (active) {
+      stop();
+      return;
+    }
+    void start();
+  };
 }
 
 export async function mount(input: PageMount): Promise<void> {
-  input.confirm.disabled = true;
-  const capability = sessionCapabilityFromHash(input.hash);
-  if (!capability) {
-    input.status.textContent = "Open this page from the receiver code.";
+  input.submit.disabled = true;
+  if (input.scan) input.scan.disabled = true;
+
+  let params = sessionParamsFromHash(input.hash);
+  if (!params) {
+    input.status.textContent = "Open this page from the terminal QR code.";
     return;
   }
-  const session = await input.post(SESSION_PREVIEW, { v: VERSION, session_capability: capability });
-  const pubkey = typeof session.pubkey === "string" ? session.pubkey : "";
-  if (typeof session.fingerprint !== "string" || !pubkey) {
-    input.status.textContent = typeof session.error === "string" ? session.error : "session_not_found";
+
+  const preview = await input.post(SESSION_PREVIEW, {
+    v: VERSION,
+    session_capability: params.sc,
+  });
+  if (typeof preview.error === "string" || typeof preview.fingerprint !== "string") {
+    params.scBytes.fill(0);
+    params.keyBytes.fill(0);
+    params = null;
+    input.status.textContent = typeof preview.error === "string" ? preview.error : "session_not_found";
     return;
   }
-  input.fingerprint.textContent = session.fingerprint;
-  input.status.textContent = "Scan or paste the ticket.";
-  let shown: string | null = null;
-  let inflight: string | null = null;
-  let generation = 0;
+
+  input.fingerprint.textContent = preview.fingerprint;
+  if (preview.state !== "active") {
+    params.scBytes.fill(0);
+    params.keyBytes.fill(0);
+    params = null;
+    input.status.textContent =
+      preview.state === "submitted" ? "Configuration was already submitted." : String(preview.state ?? "expired");
+    return;
+  }
+
+  let finished = false;
+  const remainingInitial = typeof preview.remaining_ms === "number" ? preview.remaining_ms : 300_000;
+  const deadline = Date.now() + Math.max(0, remainingInitial);
+  input.countdown.textContent = formatCountdown(remainingInitial);
+  input.status.textContent = "Paste a node URI or Mihomo YAML, or scan a QR code.";
+  if (input.scan && input.camera) input.scan.disabled = false;
+
+  let countdownId = 0;
+  const every = (globalThis as { setInterval?: (fn: () => void, ms: number) => number }).setInterval;
+  const clear = (globalThis as { clearInterval?: (id: number) => void }).clearInterval;
+  const wipeSecrets = (): void => {
+    input.payload.value = "";
+    if (params) {
+      params.scBytes.fill(0);
+      params.keyBytes.fill(0);
+      params = null;
+    }
+    stopVideoStream(input.camera);
+    if (countdownId) {
+      clear?.(countdownId);
+      countdownId = 0;
+    }
+    input.submit.disabled = true;
+    if (input.scan) input.scan.disabled = true;
+  };
+
+  if (every) {
+    countdownId = every(() => {
+      if (finished) return;
+      const left = deadline - Date.now();
+      input.countdown.textContent = formatCountdown(left);
+      if (left <= 0) {
+        finished = true;
+        wipeSecrets();
+        input.status.textContent = "Session expired. Restart devctl proxy start on your computer.";
+      }
+    }, 1000);
+  }
+
+  const updateSubmitEnabled = (): void => {
+    if (finished || !params) {
+      input.submit.disabled = true;
+      return;
+    }
+    input.submit.disabled = input.payload.value.trim().length === 0;
+  };
+
   const settle = (done: Promise<void>): void => {
     input.onSettle?.(done);
   };
-  const apply = async (text: string): Promise<void> => {
-    const ticket = ticketFromText(text);
-    if (!ticket) {
-      if (text.trim() === "") {
-        shown = null;
-        input.confirm.disabled = true;
+
+  const runSubmit = async (): Promise<void> => {
+    if (finished || !params) return;
+    const text = input.payload.value.trim();
+    if (!text) return;
+    input.submit.disabled = true;
+    if (input.scan) input.scan.disabled = true;
+    input.status.textContent = "Encrypting and sending...";
+    try {
+      const envelope = await sealPayload(params, text);
+      const res = await input.post(SESSION_SUBMIT, {
+        v: VERSION,
+        session_capability: params.sc,
+        envelope,
+      });
+      if (typeof res.error === "string" || res.state !== "submitted") {
+        input.status.textContent = typeof res.error === "string" ? res.error : "bad_request";
+        if (res.error === "expired" || res.error === "consumed" || res.error === "conflict") {
+          finished = true;
+          wipeSecrets();
+        } else {
+          updateSubmitEnabled();
+          if (input.scan && input.camera) input.scan.disabled = false;
+        }
+        return;
       }
-      return;
+      finished = true;
+      wipeSecrets();
+      input.clearHash?.();
+      input.status.textContent = "Sent securely. You can close this page.";
+    } catch {
+      input.status.textContent = "Failed to encrypt or send configuration.";
+      updateSubmitEnabled();
+      if (input.scan && input.camera) input.scan.disabled = false;
     }
-    if (ticket === shown || ticket === inflight) return;
-    inflight = ticket;
-    const generationNow = ++generation;
-    const preview = await previewTicketText(input.post, text);
-    if (generationNow !== generation) return;
-    inflight = null;
-    if (!preview || typeof preview.error === "string" || typeof preview.state !== "string") {
-      shown = null;
-      input.confirm.disabled = true;
-      input.status.textContent = typeof preview?.error === "string" ? preview.error : "bad_request";
-      return;
-    }
-    shown = ticket;
-    input.confirm.disabled = false;
-    input.status.textContent =
-      preview.state === "open" ? "Ticket is open. Press Confirm to bind." : preview.state;
   };
-  const runConfirm = async (): Promise<void> => {
-    if (!shown) return;
-    const result = await confirmTicket(input.post, {
-      ticket: shown,
-      sessionCapability: capability,
-      pubkey,
+
+  input.payload.addEventListener("input", updateSubmitEnabled);
+  input.submit.addEventListener("click", () => {
+    settle(runSubmit());
+  });
+
+  if (input.scan && input.camera) {
+    const toggleScan = createCameraScanner(
+      input.camera,
+      (decodedText) => {
+        input.payload.value = decodedText;
+        updateSubmitEnabled();
+        input.status.textContent = "QR scanned. Review and tap Send.";
+      },
+      (msg) => {
+        input.status.textContent = msg;
+      },
+    );
+    input.scan.addEventListener("click", () => {
+      if (!finished) toggleScan();
     });
-    const printed = typeof result.fingerprint === "string" ? result.fingerprint : "";
-    if (printed && printed !== input.fingerprint.textContent) {
-      input.status.textContent = "Fingerprint differs.";
-      return;
-    }
-    if (typeof result.error === "string") {
-      input.status.textContent = result.error;
-      return;
-    }
-    if (typeof result.state === "string") input.status.textContent = result.state;
-  };
-  input.ticket.addEventListener("input", () => {
-    settle(apply(input.ticket.value));
-  });
-  input.confirm.addEventListener("click", () => {
-    if (input.confirm.disabled || !shown) return;
-    settle(runConfirm());
-  });
-  const deliver = (text: string): void => {
-    settle(apply(text));
-  };
-  if (input.watch) input.watch(deliver);
-  else if (input.camera) void watchCamera(input.camera, deliver);
+  }
 }
 
 function asText(node: unknown): TextSink | null {
@@ -396,18 +514,18 @@ function asText(node: unknown): TextSink | null {
   return node as TextSink;
 }
 
-function asField(node: unknown): TicketField | null {
+function asField(node: unknown): PayloadField | null {
   if (!node || typeof node !== "object") return null;
   const field = node as { value?: unknown; addEventListener?: unknown };
   if (typeof field.value !== "string" || typeof field.addEventListener !== "function") return null;
-  return field as TicketField;
+  return field as PayloadField;
 }
 
-function asButton(node: unknown): ConfirmButton | null {
+function asButton(node: unknown): ActionButton | null {
   if (!node || typeof node !== "object") return null;
   const button = node as { disabled?: unknown; addEventListener?: unknown };
   if (typeof button.disabled !== "boolean" || typeof button.addEventListener !== "function") return null;
-  return button as ConfirmButton;
+  return button as ActionButton;
 }
 
 function asVideo(node: unknown): VideoBox | null {
@@ -449,23 +567,30 @@ async function postJson(path: string, body: Record<string, unknown>): Promise<Re
 function boot(): void {
   const host = globalThis as {
     document?: { getElementById?: (id: string) => unknown };
-    location?: { hash?: string };
+    location?: { hash?: string; pathname?: string };
+    history?: { replaceState?: (data: unknown, unused: string, url?: string) => void };
   };
   const doc = host.document;
   if (!doc || typeof doc.getElementById !== "function") return;
   const fingerprint = asText(doc.getElementById("fingerprint"));
+  const countdown = asText(doc.getElementById("countdown"));
   const status = asText(doc.getElementById("status"));
-  const ticket = asField(doc.getElementById("ticket"));
-  const confirm = asButton(doc.getElementById("confirm"));
-  if (!fingerprint || !status || !ticket || !confirm) return;
+  const payload = asField(doc.getElementById("payload"));
+  const submit = asButton(doc.getElementById("submit"));
+  if (!fingerprint || !countdown || !status || !payload || !submit) return;
   void mount({
     hash: host.location?.hash ?? "",
     fingerprint,
+    countdown,
     status,
-    ticket,
-    confirm,
+    payload,
+    scan: asButton(doc.getElementById("scan")),
+    submit,
     camera: asVideo(doc.getElementById("camera")),
     post: postJson,
+    clearHash: () => {
+      host.history?.replaceState?.(null, "", host.location?.pathname ?? "/p");
+    },
   });
 }
 
