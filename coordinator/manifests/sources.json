@@ -66,6 +66,46 @@
         }
       ]
     },
+    "mihomo-cfg": {
+      "type": "data",
+      "latest": "v1.0.0",
+      "versions": [
+        {
+          "version": "v1.0.0",
+          "upstream_url": "https://github.com/MetaCubeX/meta-rules-dat/tree/meta",
+          "files": [
+            {
+              "name": "config.template.yaml",
+              "size": 1150,
+              "sha256": "05eb1fbab5994ef817a04a30b961fa17a5efc0ef817a302711638388ed40299e",
+              "uploaded": "2026-11-30T14:06:58Z",
+              "etag": "\"ef64271f323bdc936ed60f5f532af004\""
+            },
+            {
+              "name": "private-domain.mrs",
+              "size": 781,
+              "sha256": "df452ab1bfb572f366f00001fa4525f16f137dc670aed2c60af0100dc397d3ec",
+              "uploaded": "2026-11-30T14:06:58Z",
+              "etag": "\"c6295d5ce2a1c6aeb7eca6298a3d3d49\""
+            },
+            {
+              "name": "cn-domain.mrs",
+              "size": 532882,
+              "sha256": "0b8c7c4d9773471991dd65737fdb16f3bf1baf2512c8b764d4c235318f01b7c6",
+              "uploaded": "2026-11-30T14:06:58Z",
+              "etag": "\"6ec7ddafdccc40bc42ff916e8612db22\""
+            },
+            {
+              "name": "cn-ip.mrs",
+              "size": 38081,
+              "sha256": "16c329b9450dad35130b153aa126bcedd2359abd2f686454f4e154cf61a61778",
+              "uploaded": "2026-11-30T14:06:58Z",
+              "etag": "\"08a267b35190446bd68c853b78dc1fe0\""
+            }
+          ]
+        }
+      ]
+    },
     "pi": {
       "latest": "v1.7.0",
       "versions": [
