@@ -1,0 +1,237 @@
+package install
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"devctl/internal/artifact"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestRunInstallMihomoAndPi(t *testing.T) {
+	mihomoGz := gzipBytes(t, []byte("mihomo-binary"))
+	mihomoSum := sha256Hex(mihomoGz)
+
+	piTgz := tarGzBytes(t, map[string][]byte{
+		"pi/pi":           []byte("pi-binary"),
+		"pi/package.json": []byte(`{"name":"pi"}`),
+	})
+	piSum := sha256Hex(piTgz)
+
+	winZip := zipBytes(t, map[string][]byte{
+		"mihomo-windows-amd64-compatible.exe": []byte("win-mihomo"),
+	})
+	winSum := sha256Hex(winZip)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/artifacts/mihomo":
+			_ = json.NewEncoder(w).Encode(artifact.Detail{
+				Name:   "mihomo",
+				Source: "manifest",
+				Latest: "v1.19.34",
+				Versions: []artifact.Version{{
+					Version: "v1.19.34",
+					Files: []artifact.File{
+						{
+							Name:        "mihomo-darwin-arm64-v1.19.34.gz",
+							OS:          "darwin",
+							Arch:        "arm64",
+							DownloadURL: "/artifacts/mihomo/v1.19.34/mihomo-darwin-arm64-v1.19.34.gz",
+							SHA256:      mihomoSum,
+						},
+						{
+							Name:        "mihomo-windows-amd64-compatible-v1.19.34.zip",
+							OS:          "windows",
+							Arch:        "amd64",
+							DownloadURL: "/artifacts/mihomo/v1.19.34/mihomo-windows-amd64-compatible-v1.19.34.zip",
+							SHA256:      winSum,
+						},
+					},
+				}},
+			})
+		case "/artifacts/mihomo/v1.19.34/mihomo-darwin-arm64-v1.19.34.gz":
+			_, _ = w.Write(mihomoGz)
+		case "/artifacts/mihomo/v1.19.34/mihomo-windows-amd64-compatible-v1.19.34.zip":
+			_, _ = w.Write(winZip)
+		case "/artifacts/pi":
+			_ = json.NewEncoder(w).Encode(artifact.Detail{
+				Name:   "pi",
+				Source: "manifest",
+				Latest: "v1.7.0",
+				Versions: []artifact.Version{{
+					Version: "v1.7.0",
+					Files: []artifact.File{
+						{
+							Name:        "pi-linux-x64.tar.gz",
+							OS:          "linux",
+							Arch:        "amd64",
+							SHA256:      piSum,
+							DownloadURL: "/artifacts/pi/v1.7.0/pi-linux-x64.tar.gz",
+						},
+					},
+				}},
+			})
+		case "/artifacts/pi/v1.7.0/pi-linux-x64.tar.gz":
+			_, _ = w.Write(piTgz)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfgDir := t.TempDir()
+	var out bytes.Buffer
+
+	resM, err := Run(context.Background(), Options{
+		Coordinator: srv.URL,
+		ConfigDir:   cfgDir,
+		Tool:        "mihomo",
+		GOOS:        "darwin",
+		GOARCH:      "arm64",
+		Out:         &out,
+		HTTPClient:  srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("install mihomo failed: %v", err)
+	}
+	if resM.SHA256 != mihomoSum || !strings.Contains(out.String(), "(verified)") {
+		t.Fatalf("unexpected mihomo result: %+v, out=%q", resM, out.String())
+	}
+	gotM, err := os.ReadFile(filepath.Join(cfgDir, "bin", "mihomo"))
+	if err != nil || string(gotM) != "mihomo-binary" {
+		t.Fatalf("installed mihomo = %q, %v", gotM, err)
+	}
+
+	// Bundle install for pi
+	resP, err := Run(context.Background(), Options{
+		Coordinator: srv.URL,
+		ConfigDir:   cfgDir,
+		Tool:        "pi",
+		GOOS:        "linux",
+		GOARCH:      "amd64",
+		Out:         &out,
+		HTTPClient:  srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("install pi failed: %v", err)
+	}
+	if resP.SHA256 != piSum {
+		t.Fatalf("unexpected pi result: %+v", resP)
+	}
+	gotP, err := os.ReadFile(filepath.Join(cfgDir, "bin", "pi"))
+	if err != nil || string(gotP) != "pi-binary" {
+		t.Fatalf("installed pi = %q, %v", gotP, err)
+	}
+	if _, err := os.Stat(filepath.Join(cfgDir, "tools", "pi", "v1.7.0", "pi", "package.json")); err != nil {
+		t.Fatalf("expected bundle sibling file: %v", err)
+	}
+
+	// Windows zip install for mihomo
+	if _, err := Run(context.Background(), Options{
+		Coordinator: srv.URL,
+		ConfigDir:   cfgDir,
+		Tool:        "mihomo",
+		GOOS:        "windows",
+		GOARCH:      "amd64",
+		HTTPClient:  srv.Client(),
+	}); err != nil {
+		t.Fatalf("install mihomo windows failed: %v", err)
+	}
+	gotWin, err := os.ReadFile(filepath.Join(cfgDir, "bin", "mihomo.exe"))
+	if err != nil || string(gotWin) != "win-mihomo" {
+		t.Fatalf("installed win mihomo = %q, %v", gotWin, err)
+	}
+
+	// Bad explicit sha256 fails
+	if _, err := Run(context.Background(), Options{
+		Coordinator:    srv.URL,
+		ConfigDir:      cfgDir,
+		Tool:           "mihomo",
+		GOOS:           "darwin",
+		GOARCH:         "arm64",
+		ExpectedSHA256: strings.Repeat("f", 64),
+		HTTPClient:     srv.Client(),
+	}); err == nil {
+		t.Fatal("expected sha256 mismatch error")
+	}
+
+	// Unsupported tool fails
+	if _, err := Run(context.Background(), Options{
+		Coordinator: srv.URL,
+		ConfigDir:   cfgDir,
+		Tool:        "curl",
+	}); err == nil {
+		t.Fatal("expected unsupported tool error")
+	}
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func gzipBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	if _, err := gw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func tarGzBytes(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	for name, body := range files {
+		hdr := &tar.Header{Name: name, Mode: 0o755, Size: int64(len(body))}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func zipBytes(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, body := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
