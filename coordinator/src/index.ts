@@ -2,6 +2,7 @@ import { handleArtifacts, WEB_CSP } from "./artifacts";
 import { finishConfirm, pageStatus } from "./bind";
 import { decodeB64Url, encodeHex, originFromUrl, sha256 } from "./bytes";
 import { admit, sourceKey } from "./gate";
+import { handleInstallScript, isInstallScriptPath } from "./install";
 import {
   boolField,
   errorResponse,
@@ -251,6 +252,11 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/artifacts" || url.pathname.startsWith("/artifacts/")) {
       const response = await handleArtifacts(request, url, env.ARTIFACTS, env.ASSETS);
+      logResult(routeName(url.pathname), response.status);
+      return response;
+    }
+    if (isInstallScriptPath(url.pathname)) {
+      const response = await handleInstallScript(request, url, env.ASSETS);
       logResult(routeName(url.pathname), response.status);
       return response;
     }

@@ -9,10 +9,12 @@ import (
 	"devctl/internal/artifact"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -119,6 +121,86 @@ func TestRunUpdateCheckAndReplace(t *testing.T) {
 	}
 	got, err := os.ReadFile(exePath)
 	if err != nil || string(got) != "new-devctl-binary" {
+		t.Fatalf("replaced exe = %q, %v", got, err)
+	}
+}
+
+func TestRunUpdateResumesWithRange(t *testing.T) {
+	newArchive := tarGzBytes(t, map[string][]byte{
+		"devctl_0.3.1_linux_amd64/bin/devctl": []byte("resumed-devctl-binary"),
+	})
+	sum := sha256.Sum256(newArchive)
+	hexSum := hex.EncodeToString(sum[:])
+
+	var attempts int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/artifacts/devctl":
+			_ = json.NewEncoder(w).Encode(artifact.Detail{
+				Name:   "devctl",
+				Source: "manifest",
+				Latest: "v0.3.1",
+				Versions: []artifact.Version{{
+					Version: "v0.3.1",
+					Files: []artifact.File{{
+						Name:        "devctl_0.3.1_linux_amd64.tar.gz",
+						OS:          "linux",
+						Arch:        "amd64",
+						Size:        int64(len(newArchive)),
+						SHA256:      hexSum,
+						DownloadURL: "/artifacts/devctl/v0.3.1/devctl_0.3.1_linux_amd64.tar.gz",
+					}},
+				}},
+			})
+		case "/artifacts/devctl/v0.3.1/devctl_0.3.1_linux_amd64.tar.gz":
+			attempts++
+			if attempts == 1 {
+				w.Header().Set("Content-Length", strconv.Itoa(len(newArchive)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(newArchive[:24])
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						_ = conn.Close()
+					}
+				}
+				return
+			}
+			if r.Header.Get("Range") != "bytes=24-" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 24-%d/%d", len(newArchive)-1, len(newArchive)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(newArchive)-24))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(newArchive[24:])
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "devctl")
+	if err := os.WriteFile(exePath, []byte("old-devctl"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Run(t.Context(), Options{
+		Coordinator:    srv.URL,
+		ConfigDir:      dir,
+		CurrentVersion: "v0.3.0",
+		ExecutablePath: exePath,
+		GOOS:           "linux",
+		GOARCH:         "amd64",
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil || !res.Updated || res.SHA256 != hexSum || attempts != 2 {
+		t.Fatalf("update resume = (%+v, attempts=%d, err=%v)", res, attempts, err)
+	}
+	got, err := os.ReadFile(exePath)
+	if err != nil || string(got) != "resumed-devctl-binary" {
 		t.Fatalf("replaced exe = %q, %v", got, err)
 	}
 }

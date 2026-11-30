@@ -83,8 +83,14 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 	defer os.RemoveAll(tmpDir)
 
+	resumePath, _ := artifact.ResumePartPath(filepath.Join(opts.ConfigDir, "cache", "downloads"), wantSHA)
 	archivePath := filepath.Join(tmpDir, filepath.Base(matched.Name))
-	actualSHA, _, err := client.DownloadToFile(ctx, matched.DownloadURL, archivePath, wantSHA)
+	actualSHA, _, err := client.DownloadFile(ctx, matched.DownloadURL, archivePath, artifact.DownloadOptions{
+		ExpectedSHA256: wantSHA,
+		ExpectedSize:   matched.Size,
+		ExpectedETag:   matched.ETag,
+		ResumePath:     resumePath,
+	})
 	if err != nil {
 		return nil, err
 	}

@@ -21,6 +21,7 @@ func newUpdateCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			_, err := update.Run(cmd.Context(), update.Options{
 				Coordinator:    coordinator,
+				ConfigDir:      cfg.ConfigDir,
 				TargetVersion:  version,
 				ExpectedSHA256: sha256Hex,
 				CheckOnly:      checkOnly,

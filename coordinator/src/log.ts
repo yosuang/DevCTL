@@ -1,6 +1,12 @@
 import { isServerError, protocol, type ServerError } from "./protocol";
 
-const routes = new Set<string>([...Object.keys(protocol.routes), "artifacts", "unknown"]);
+const routes = new Set<string>([
+  ...Object.keys(protocol.routes),
+  "artifacts",
+  "install_sh",
+  "install_ps1",
+  "unknown",
+]);
 
 export interface LogFields {
   route?: string;
@@ -26,6 +32,12 @@ export function logEvent(event: "result" | "error", fields: LogFields): void {
 export function routeName(pathname: string): string {
   if (pathname === "/artifacts" || pathname.startsWith("/artifacts/")) {
     return "artifacts";
+  }
+  if (pathname === "/install.sh") {
+    return "install_sh";
+  }
+  if (pathname === "/install.ps1") {
+    return "install_ps1";
   }
   for (const [name, path] of Object.entries(protocol.routes)) {
     if (path === pathname) return name;
