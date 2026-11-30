@@ -2,34 +2,62 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 )
 
-const listenTimeout = 20 * time.Second
+const (
+	listenTimeout  = 20 * time.Second
+	defaultMixPort = 7890
+	portScanWindow = 50
+	runtimeDirName = "runtime"
+	stateFileName  = "state.json"
+	mihomoPersist  = "mihomo"
+)
 
-func launch(ctx context.Context, dir, exe string, port int, body []byte) error {
-	if err := prepareDir(dir); err != nil {
+type runtimeState struct {
+	PID       int    `json:"pid"`
+	Addr      string `json:"addr"`
+	Port      int    `json:"port"`
+	TUN       bool   `json:"tun"`
+	Exe       string `json:"exe"`
+	StartedAt string `json:"started_at"`
+}
+
+func activeRuntimeDir(configDir string) string {
+	return filepath.Join(configDir, "proxy", runtimeDirName)
+}
+
+func mihomoPersistDir(configDir string) string {
+	return filepath.Join(configDir, "persist", mihomoPersist)
+}
+
+func launch(ctx context.Context, runtimeDir, workDir, exe string, port int, enableTUN bool, body []byte) error {
+	if err := prepareDir(runtimeDir); err != nil {
 		return err
 	}
-	configPath := filepath.Join(dir, "config.yaml")
+	if err := prepareDir(workDir); err != nil {
+		return err
+	}
+	configPath := filepath.Join(runtimeDir, "config.yaml")
 	if err := writePrivate(configPath, body); err != nil {
 		return err
 	}
 	addr := net.JoinHostPort(loopbackHost, strconv.Itoa(port))
-	if err := writePrivate(filepath.Join(dir, "addr"), []byte(addr+"\n")); err != nil {
+	if err := writePrivate(filepath.Join(runtimeDir, "addr"), []byte(addr+"\n")); err != nil {
 		return err
 	}
-	if err := writePrivate(filepath.Join(dir, "exe"), []byte(exe+"\n")); err != nil {
+	if err := writePrivate(filepath.Join(runtimeDir, "exe"), []byte(exe+"\n")); err != nil {
 		return err
 	}
-	logPath := filepath.Join(dir, "core.log")
+	logPath := filepath.Join(runtimeDir, "core.log")
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return local("copy_incomplete", "file protection could not be applied")
@@ -43,9 +71,10 @@ func launch(ctx context.Context, dir, exe string, port int, body []byte) error {
 		_ = logFile.Close()
 		return local("core_missing", "executable cannot be run")
 	}
-	cmd := exec.Command(exe, "-d", dir, "-f", configPath)
+
+	cmd := exec.Command(exe, "-d", workDir, "-f", configPath)
 	cmd.Path = exe
-	cmd.Dir = dir
+	cmd.Dir = workDir
 	cmd.Env = childEnv()
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
@@ -58,22 +87,30 @@ func launch(ctx context.Context, dir, exe string, port int, body []byte) error {
 	}
 	_ = stdin.Close()
 	pid := cmd.Process.Pid
-	if err := writePrivate(filepath.Join(dir, "pid"), []byte(strconv.Itoa(pid)+"\n")); err != nil {
+	if err := writePrivate(filepath.Join(runtimeDir, "pid"), []byte(strconv.Itoa(pid)+"\n")); err != nil {
 		_ = terminate(context.Background(), pid)
 		_ = cmd.Wait()
 		_ = logFile.Close()
 		return err
 	}
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt)
-	defer signal.Stop(sig)
-	if err := waitListen(ctx, cmd, addr, sig, logFile); err != nil {
+	stateRaw, err := json.Marshal(runtimeState{
+		PID:       pid,
+		Addr:      addr,
+		Port:      port,
+		TUN:       enableTUN,
+		Exe:       exe,
+		StartedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err == nil {
+		_ = writePrivate(filepath.Join(runtimeDir, stateFileName), append(stateRaw, '\n'))
+	}
+	if err := waitListen(ctx, cmd, addr, logFile); err != nil {
 		return err
 	}
-	return writeListening(port)
+	return nil
 }
 
-func waitListen(ctx context.Context, cmd *exec.Cmd, addr string, sig <-chan os.Signal, logFile *os.File) error {
+func waitListen(ctx context.Context, cmd *exec.Cmd, addr string, logFile *os.File) error {
 	exited := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
@@ -96,11 +133,10 @@ func waitListen(ctx context.Context, cmd *exec.Cmd, addr string, sig <-chan os.S
 		case <-ctx.Done():
 			_ = terminate(context.Background(), cmd.Process.Pid)
 			<-exited
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return errInterrupted
+			}
 			return ctx.Err()
-		case <-sig:
-			_ = terminate(context.Background(), cmd.Process.Pid)
-			<-exited
-			return errInterrupted
 		case <-exited:
 			return errNotListening
 		case <-deadline.C:
@@ -112,34 +148,48 @@ func waitListen(ctx context.Context, cmd *exec.Cmd, addr string, sig <-chan os.S
 	}
 }
 
-func adopt(dir, exe string) (bool, error) {
+func adoptState(dir, exe string) (runtimeState, bool, error) {
 	if _, err := os.Stat(dir); err != nil {
-		return false, nil
+		return runtimeState{}, false, nil
 	}
 	pid, ok := readPID(filepath.Join(dir, "pid"))
 	if !ok {
-		return false, removeIfRuntime(dir)
+		return runtimeState{}, false, removeIfRuntime(dir)
 	}
 	alive, image := inspect(pid)
 	if !alive {
-		return false, removeIfRuntime(dir)
+		return runtimeState{}, false, removeIfRuntime(dir)
 	}
 	want, err := readText(filepath.Join(dir, "exe"))
 	if err != nil || !samePath(want, exe) || !imageMatch(image, exe) {
-		return true, errProcessMatch
+		return runtimeState{}, true, errProcessMatch
 	}
 	addr, port, ok := readLoopback(filepath.Join(dir, "addr"))
 	if !ok || !portAccepts(addr) {
-		return true, errNotListening
+		return runtimeState{}, true, errNotListening
 	}
-	if err := writeListening(port); err != nil {
-		return true, err
+	st, _ := readRuntimeState(dir)
+	st.PID = pid
+	st.Addr = addr
+	st.Port = port
+	st.Exe = exe
+	return st, true, nil
+}
+
+func readRuntimeState(dir string) (runtimeState, bool) {
+	raw, err := os.ReadFile(filepath.Join(dir, stateFileName))
+	if err != nil {
+		return runtimeState{}, false
 	}
-	return true, nil
+	var st runtimeState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return runtimeState{}, false
+	}
+	return st, true
 }
 
 func removeIfRuntime(dir string) error {
-	if _, ok := parseRuntimeName(filepath.Base(dir)); !ok {
+	if filepath.Base(dir) != runtimeDirName {
 		return errProcessMatch
 	}
 	if err := os.RemoveAll(dir); err != nil {
@@ -177,21 +227,19 @@ func processAliveIn(dir string) bool {
 	return alive
 }
 
-func freePort() (int, error) {
-	ln, err := net.Listen("tcp", net.JoinHostPort(loopbackHost, "0"))
-	if err != nil {
-		return 0, errNotListening
+func findAvailableMixedPort(base int) (int, error) {
+	if base <= 0 {
+		base = defaultMixPort
 	}
-	addr, ok := ln.Addr().(*net.TCPAddr)
-	if !ok || addr == nil || addr.Port < 1 {
+	for p := base; p < base+portScanWindow && p <= 65535; p++ {
+		ln, err := net.Listen("tcp", net.JoinHostPort(loopbackHost, strconv.Itoa(p)))
+		if err != nil {
+			continue
+		}
 		_ = ln.Close()
-		return 0, errNotListening
+		return p, nil
 	}
-	port := addr.Port
-	if err := ln.Close(); err != nil {
-		return 0, err
-	}
-	return port, nil
+	return 0, errNotListening
 }
 
 func portAccepts(addr string) bool {
@@ -285,10 +333,6 @@ func writePrivate(path string, data []byte) error {
 	return syncDir(filepath.Dir(path))
 }
 
-func ticketRuntime(configDir, hash string) string {
-	return filepath.Join(configDir, "proxy", "ticket-"+hash)
-}
-
 func insideRuntime(configDir, dir string) bool {
 	root, err := filepath.Abs(filepath.Join(configDir, "proxy"))
 	if err != nil {
@@ -302,8 +346,7 @@ func insideRuntime(configDir, dir string) bool {
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
 		return false
 	}
-	_, ok := parseRuntimeName(rel)
-	return ok
+	return rel == runtimeDirName
 }
 
 func removeRuntime(configDir, dir string) error {
@@ -314,70 +357,6 @@ func removeRuntime(configDir, dir string) error {
 		return local("copy_incomplete", "file protection could not be applied")
 	}
 	return nil
-}
-
-func matchingRuntimes(configDir, prefix string) ([]string, error) {
-	root := filepath.Join(configDir, "proxy")
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, local("copy_incomplete", "no complete copy is available")
-	}
-	var dirs []string
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		hash, ok := parseRuntimeName(entry.Name())
-		if !ok {
-			continue
-		}
-		if prefix != "" && !strings.HasPrefix(hash, prefix) {
-			continue
-		}
-		dirs = append(dirs, filepath.Join(root, entry.Name()))
-	}
-	return dirs, nil
-}
-
-func parseRuntimeName(name string) (string, bool) {
-	hash, ok := strings.CutPrefix(name, "ticket-")
-	if !ok || !validHash(hash) {
-		return "", false
-	}
-	return hash, true
-}
-
-func validHash(hash string) bool {
-	return len(hash) == 64 && isHex(hash)
-}
-
-func normalizePrefix(prefix string) (string, error) {
-	prefix = strings.ToLower(strings.TrimSpace(prefix))
-	if prefix == "" {
-		return "", nil
-	}
-	if strings.Contains(prefix, "..") || strings.ContainsAny(prefix, `/\`) || !isHex(prefix) {
-		return "", local("copy_incomplete", "no complete copy is available")
-	}
-	return prefix, nil
-}
-
-func isHex(value string) bool {
-	if value == "" {
-		return false
-	}
-	for _, r := range value {
-		switch {
-		case r >= '0' && r <= '9':
-		case r >= 'a' && r <= 'f':
-		default:
-			return false
-		}
-	}
-	return true
 }
 
 func readPID(path string) (int, bool) {

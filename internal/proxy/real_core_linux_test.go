@@ -50,20 +50,24 @@ func TestRealCoreObservation(t *testing.T) {
 
 	dir := t.TempDir()
 	keep(t, dir)
-	copyDir := plantCopy(t, dir, 0x11, "copy_complete", "", uri)
-	journal := readFile(t, filepath.Join(copyDir, "journal"))
+	persistDir := mihomoPersistDir(dir)
+	if err := os.MkdirAll(persistDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tmpl := []byte("mode: rule\nlog-level: info\n")
+	if err := os.WriteFile(filepath.Join(persistDir, "config.template.yaml"), tmpl, 0o600); err != nil {
+		t.Fatal(err)
+	}
 
-	first := observeSession(t, dir, core, work, upstreamPort, pin, origin)
-	assertSameBytes(t, filepath.Join(copyDir, "journal"), journal)
-	stopOwned(t, dir, copyDir, uri, journal, first.pid, first.addr)
+	first := observeSession(t, dir, core, work, upstreamPort, pin, origin, uri)
+	cfgBytes := readFile(t, filepath.Join(persistDir, "config.yaml"))
+	stopOwned(t, dir, persistDir, cfgBytes, first.pid, first.addr)
 
-	copyDir = plantCopy(t, dir, 0x11, "copy_complete", "", uri)
-	journal = readFile(t, filepath.Join(copyDir, "journal"))
-	second := observeSession(t, dir, core, work, upstreamPort, pin, origin)
+	second := observeSession(t, dir, core, work, upstreamPort, pin, origin, uri)
 	if second.pid == first.pid || processAlive(first.pid) {
 		t.Fatalf("recovery pid %d", second.pid)
 	}
-	stopOwned(t, dir, copyDir, uri, journal, second.pid, second.addr)
+	stopOwned(t, dir, persistDir, cfgBytes, second.pid, second.addr)
 	t.Logf(
 		"forwarded through %s then %s; pids %d and %d; upstream %d",
 		first.addr, second.addr, first.pid, second.pid, upstreamPID,
@@ -76,11 +80,17 @@ type sessionObs struct {
 	port int
 }
 
-func observeSession(t *testing.T, dir, core, work string, upstreamPort int, pin string, origin *loopbackOrigin) sessionObs {
+func observeSession(t *testing.T, dir, core, work string, upstreamPort int, pin string, origin *loopbackOrigin, uri string) sessionObs {
 	t.Helper()
-	out, err := callStart(t, dir, "", core)
+	out, err := callStartOpts(t, StartOptions{
+		ConfigDir: dir,
+		CorePath:  core,
+		TUN:       TUNOff,
+		Direct:    true,
+		In:        strings.NewReader(uri),
+	})
 	if err != nil {
-		t.Fatalf("start %v\nclient %s\nupstream %s", err, logTail(t, filepath.Join(runtimeDir(dir, 0x11), "core.log")), logTail(t, filepath.Join(work, "upstream.log")))
+		t.Fatalf("start %v\nclient %s\nupstream %s", err, logTail(t, filepath.Join(activeRuntimeDir(dir), "core.log")), logTail(t, filepath.Join(work, "upstream.log")))
 	}
 	if strings.Contains(out, "ready") || strings.Contains(out, loopbackAuth) {
 		t.Fatal("output")
@@ -91,15 +101,15 @@ func observeSession(t *testing.T, dir, core, work string, upstreamPort int, pin 
 	assertOwnedLoopback(t, pid, port)
 	assertNoManagement(t, dir, port, upstreamPort, pin)
 	if err := origin.download(port); err != nil {
-		t.Fatalf("forward %v\nclient %s\nupstream %s", err, logTail(t, filepath.Join(runtimeDir(dir, 0x11), "core.log")), logTail(t, filepath.Join(work, "upstream.log")))
+		t.Fatalf("forward %v\nclient %s\nupstream %s", err, logTail(t, filepath.Join(activeRuntimeDir(dir), "core.log")), logTail(t, filepath.Join(work, "upstream.log")))
 	}
 	return sessionObs{pid: pid, port: port, addr: net.JoinHostPort(loopbackHost, strconv.Itoa(port))}
 }
 
-func stopOwned(t *testing.T, dir, copyDir, _ string, journal []byte, pid int, addr string) {
+func stopOwned(t *testing.T, dir, persistDir string, cfgBytes []byte, pid int, addr string) {
 	t.Helper()
-	out, err := callStop(t, dir, "")
-	if err != nil || out != "stopped\n"+credentialNotice {
+	out, err := callStop(t, dir)
+	if err != nil || !strings.Contains(out, "stopped") {
 		t.Fatalf("stop %v %q", err, redact(out))
 	}
 	if strings.Contains(out, "ready") || strings.Contains(out, loopbackAuth) {
@@ -113,13 +123,10 @@ func stopOwned(t *testing.T, dir, copyDir, _ string, journal []byte, pid int, ad
 		_ = conn.Close()
 		t.Fatal("port still accepts")
 	}
-	if _, statErr := os.Stat(runtimeDir(dir, 0x11)); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(activeRuntimeDir(dir)); !os.IsNotExist(statErr) {
 		t.Fatal("runtime remains")
 	}
-	if _, statErr := os.Stat(filepath.Join(copyDir, "copy")); !os.IsNotExist(statErr) {
-		t.Fatal("temporary plaintext remains")
-	}
-	assertSameBytes(t, filepath.Join(copyDir, "journal"), journal)
+	assertSameBytes(t, filepath.Join(persistDir, "config.yaml"), cfgBytes)
 }
 
 func realCorePath(t *testing.T) string {
@@ -409,7 +416,7 @@ func discardSocksBind(r io.Reader, atyp byte) error {
 
 func assertNoManagement(t *testing.T, dir string, socksPort, upstreamPort int, pin string) {
 	t.Helper()
-	body := readFile(t, filepath.Join(runtimeDir(dir, 0x11), "config.yaml"))
+	body := readFile(t, filepath.Join(activeRuntimeDir(dir), "config.yaml"))
 	doc := assertSafeConfig(t, body, socksPort)
 	item := proxyItem(t, doc)
 	gotPort, ok := item["port"].(int)
@@ -470,6 +477,53 @@ func assertCoreImage(t *testing.T, pid int, core string) {
 	if !samePath(got, core) {
 		t.Fatalf("image %s", got)
 	}
+}
+
+func socketInodes(t *testing.T, pid int) map[string]struct{} {
+	t.Helper()
+	inodes := map[string]struct{}{}
+	entries, err := os.ReadDir("/proc/" + strconv.Itoa(pid) + "/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		target, linkErr := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "fd", entry.Name()))
+		if linkErr != nil || !strings.HasPrefix(target, "socket:[") || !strings.HasSuffix(target, "]") {
+			continue
+		}
+		inodes[target[len("socket:["):len(target)-1]] = struct{}{}
+	}
+	return inodes
+}
+
+func parseProcAddr(field string) (string, int, bool) {
+	host, portHex, ok := strings.Cut(field, ":")
+	if !ok {
+		return "", 0, false
+	}
+	port64, err := strconv.ParseUint(portHex, 16, 16)
+	if err != nil {
+		return "", 0, false
+	}
+	raw, err := hex.DecodeString(host)
+	if err != nil {
+		return "", 0, false
+	}
+	if len(raw) == 4 {
+		ip := net.IPv4(raw[3], raw[2], raw[1], raw[0])
+		return ip.String(), int(port64), true
+	}
+	if len(raw) == 16 {
+		ip := make(net.IP, 16)
+		for i := 0; i < 16; i += 4 {
+			ip[i] = raw[i+3]
+			ip[i+1] = raw[i+2]
+			ip[i+2] = raw[i+1]
+			ip[i+3] = raw[i]
+		}
+		return ip.String(), int(port64), true
+	}
+	return "", 0, false
 }
 
 func boundSockets(t *testing.T, pid int, tables []string, state string) []string {
@@ -650,6 +704,15 @@ func assertSameBytes(t *testing.T, path string, want []byte) {
 	if string(readFile(t, path)) != string(want) {
 		t.Fatal(path)
 	}
+}
+
+func readFile(t *testing.T, path string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }
 
 func redact(text string) string {

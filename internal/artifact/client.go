@@ -34,6 +34,11 @@ const (
 	defaultInitialBackoff = 250 * time.Millisecond
 	defaultMaxBackoff     = 5 * time.Second
 	stalePartMaxAge       = 7 * 24 * time.Hour
+
+	// TypeApp marks an executable tool artifact.
+	TypeApp = "app"
+	// TypeData marks a platform-independent data/config artifact.
+	TypeData = "data"
 )
 
 var (
@@ -55,14 +60,28 @@ type IndexItem struct {
 	Name   string `json:"name"`
 	Href   string `json:"href"`
 	Latest string `json:"latest,omitempty"`
+	Type   string `json:"type,omitempty"`
 }
 
 // Detail represents GET /artifacts/<name>?format=json.
 type Detail struct {
 	Name     string    `json:"name"`
 	Source   string    `json:"source"`
+	Type     string    `json:"type,omitempty"`
 	Latest   string    `json:"latest"`
 	Versions []Version `json:"versions"`
+}
+
+// ArtifactType returns the normalized artifact type, defaulting to TypeApp when omitted.
+func (d *Detail) ArtifactType() string {
+	if d == nil {
+		return TypeApp
+	}
+	t := strings.ToLower(strings.TrimSpace(d.Type))
+	if t == "" {
+		return TypeApp
+	}
+	return t
 }
 
 // Version represents a single release version of an artifact.

@@ -218,6 +218,14 @@ function buildManifests(source) {
       });
     }
 
+    let artifactType;
+    if (spec.type !== undefined && spec.type !== null) {
+      if (spec.type !== "app" && spec.type !== "data") {
+        fail(`invalid artifact type for ${name}: ${String(spec.type)}`);
+      }
+      artifactType = spec.type;
+    }
+
     let latest = null;
     if (spec.latest !== undefined && spec.latest !== null) {
       latest = assertSafeSegment(spec.latest, VERSION_RE, `${name}.latest`);
@@ -233,14 +241,21 @@ function buildManifests(source) {
     if (latest !== null) {
       rootItem.latest = latest;
     }
+    if (artifactType !== undefined) {
+      rootItem.type = artifactType;
+    }
     rootItems.push(rootItem);
 
-    perArtifact.set(name, {
+    const detailManifest = {
       schema: 1,
       name,
       latest,
       versions,
-    });
+    };
+    if (artifactType !== undefined) {
+      detailManifest.type = artifactType;
+    }
+    perArtifact.set(name, detailManifest);
   }
 
   rootItems.sort((a, b) => a.name.localeCompare(b.name, "en"));

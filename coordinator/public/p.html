@@ -4,54 +4,21 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>DevCTL</title>
-    <style>
-      body {
-        margin: 1.5rem;
-        font-family: sans-serif;
-        line-height: 1.4;
-      }
-      h1 {
-        font-size: 1.4rem;
-      }
-      #fingerprint {
-        font-family: monospace;
-        font-size: 1.4rem;
-        letter-spacing: 0.06em;
-      }
-      video,
-      textarea,
-      label {
-        display: block;
-      }
-      video,
-      textarea {
-        width: 100%;
-        max-width: 28rem;
-      }
-      textarea {
-        height: 6rem;
-      }
-      label,
-      button {
-        margin-top: 1rem;
-      }
-      button {
-        font-size: 1.1rem;
-        padding: 0.7rem 1.2rem;
-      }
-      button:disabled {
-        opacity: 0.45;
-      }
-    </style>
+    <link rel="stylesheet" href="/p.css" />
   </head>
   <body>
-    <h1>Confirm pairing</h1>
-    <p>Receiver fingerprint</p>
-    <p id="fingerprint"></p>
-    <video id="camera" autoplay muted playsinline></video>
-    <label for="ticket">Ticket</label>
-    <textarea id="ticket" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
-    <button id="confirm" type="button" disabled>Confirm</button>
+    <h1>Send configuration</h1>
+    <div class="meta-row">
+      <p id="fingerprint"></p>
+      <p id="countdown"></p>
+    </div>
+    <video id="camera" autoplay muted playsinline hidden></video>
+    <label for="payload">Node URI or Mihomo YAML</label>
+    <textarea id="payload" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+    <div class="actions">
+      <button id="scan" type="button" disabled>Scan QR</button>
+      <button id="submit" class="primary" type="button" disabled>Send</button>
+    </div>
     <p id="status" aria-live="polite"></p>
     <script src="/jsQR.js"></script>
     <script type="module" src="/page.js"></script>

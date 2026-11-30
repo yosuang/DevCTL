@@ -9,6 +9,12 @@ const MAX_MANIFEST_BYTES = 1024 * 1024;
 export const WEB_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
+export type ArtifactType = "app" | "data";
+
+function isArtifactType(value: unknown): value is ArtifactType {
+  return value === "app" || value === "data";
+}
+
 export type ArtifactRoute =
   | { ok: true; kind: "root" }
   | { ok: true; kind: "artifact"; name: string }
@@ -185,6 +191,7 @@ interface RootArtifactItem {
   name: string;
   href: string;
   latest?: string;
+  type?: ArtifactType;
 }
 
 function parseRootManifest(raw: unknown): RootArtifactItem[] | null {
@@ -213,6 +220,12 @@ function parseRootManifest(raw: unknown): RootArtifactItem[] | null {
         return null;
       }
       item.latest = entry.latest;
+    }
+    if (entry.type !== undefined && entry.type !== null) {
+      if (!isArtifactType(entry.type)) {
+        return null;
+      }
+      item.type = entry.type;
     }
     items.push(item);
   }
@@ -336,10 +349,15 @@ function parseManifestFile(
 function parseArtifactManifest(
   raw: unknown,
   expectedName: string,
-): { latest: string | null; versions: ArtifactVersionEntry[] } | null {
+): { latest: string | null; type?: ArtifactType; versions: ArtifactVersionEntry[] } | null {
   if (!isPlainRecord(raw)) return null;
   if (raw.schema !== undefined && raw.schema !== 1) return null;
   if (raw.name !== undefined && raw.name !== expectedName) return null;
+  let artifactType: ArtifactType | undefined;
+  if (raw.type !== undefined && raw.type !== null) {
+    if (!isArtifactType(raw.type)) return null;
+    artifactType = raw.type;
+  }
   if (!Array.isArray(raw.versions) || raw.versions.length === 0) return null;
 
   const seenVersions = new Set<string>();
@@ -381,24 +399,23 @@ function parseArtifactManifest(
     latest = raw.latest;
   }
 
-  return { latest, versions };
+  return artifactType ? { latest, type: artifactType, versions } : { latest, versions };
 }
 
 async function handleArtifactDetail(method: string, name: string, bucket: R2Bucket): Promise<Response> {
   const raw = await readManifestJson(bucket, `${name}/manifest.json`);
   const parsed = raw !== null ? parseArtifactManifest(raw, name) : null;
   if (parsed) {
-    return jsonResponse(
-      {
-        name,
-        source: "manifest",
-        latest: parsed.latest,
-        versions: parsed.versions,
-      },
-      200,
-      "public, max-age=60",
-      method === "HEAD",
-    );
+    const payload: Record<string, unknown> = {
+      name,
+      source: "manifest",
+      latest: parsed.latest,
+      versions: parsed.versions,
+    };
+    if (parsed.type) {
+      payload.type = parsed.type;
+    }
+    return jsonResponse(payload, 200, "public, max-age=60", method === "HEAD");
   }
   const rootRaw = await readManifestJson(bucket, "manifest.json");
   const rootItems = rootRaw !== null ? parseRootManifest(rootRaw) : null;

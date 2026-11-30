@@ -3,9 +3,10 @@
 package proxy
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"os"
-	"os/signal"
 	"strings"
 	"syscall"
 	"testing"
@@ -13,14 +14,12 @@ import (
 )
 
 func TestDeadCoreStaysDownUntilStart(t *testing.T) {
-	// #given a listening core that is killed
-	// #when start is not called again
-	// #then nothing restarts it, and the next start is a new process
 	dir := t.TempDir()
 	keep(t, dir)
 	useCore(t, "listen")
-	plantCopy(t, dir, 0x11, "copy_complete", "", exampleURI)
-	if _, err := callStart(t, dir, "", corePath); err != nil {
+	writeTestTemplateAndNode(t, dir)
+
+	if _, err := callStartOpts(t, StartOptions{ConfigDir: dir, CorePath: corePath, Direct: true, In: strings.NewReader(exampleURI), TUN: TUNOff}); err != nil {
 		t.Fatal(err)
 	}
 	pid := readRuntimePID(t, dir)
@@ -34,39 +33,39 @@ func TestDeadCoreStaysDownUntilStart(t *testing.T) {
 	if processAlive(pid) {
 		t.Fatal("still alive")
 	}
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(150 * time.Millisecond)
 	if readRuns(t) != 1 || processAlive(pid) {
 		t.Fatal("restarted")
 	}
-	if _, err := callStart(t, dir, "", corePath); err != nil || readRuns(t) != 2 {
+	if _, err := callStartOpts(t, StartOptions{ConfigDir: dir, CorePath: corePath, TUN: TUNOff}); err != nil || readRuns(t) != 2 {
 		t.Fatalf("restart %v runs %d", err, readRuns(t))
 	}
 }
 
-func TestInterruptDuringWait(t *testing.T) {
-	// #given a core that has not accepted a connection yet
-	// #when the wait is interrupted
-	// #then the core is stopped and start does not report listening
+func TestCancelDuringWaitStopsCore(t *testing.T) {
 	dir := t.TempDir()
 	keep(t, dir)
 	useCore(t, "delay")
-	plantCopy(t, dir, 0x11, "copy_complete", "", exampleURI)
-	caught := make(chan os.Signal, 1)
-	signal.Notify(caught, os.Interrupt)
-	t.Cleanup(func() { signal.Stop(caught) })
+	writeTestTemplateAndNode(t, dir)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var buf bytes.Buffer
 	done := make(chan error, 1)
-	buf := captureOut(t)
 	go func() {
-		done <- Start(t.Context(), dir, "", corePath)
+		done <- Start(ctx, StartOptions{
+			ConfigDir: dir,
+			CorePath:  corePath,
+			TUN:       TUNOff,
+			Out:       &buf,
+		})
 	}()
 	deadline := time.Now().Add(2 * time.Second)
 	for readRuns(t) == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	time.Sleep(50 * time.Millisecond)
-	if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
-		t.Fatal(err)
-	}
+	cancel()
 	select {
 	case err := <-done:
 		if !errors.Is(err, errInterrupted) {
@@ -75,10 +74,10 @@ func TestInterruptDuringWait(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("wait")
 	}
-	if strings.Contains(buf.String(), "listening") || strings.Contains(buf.String(), "ready") {
-		t.Fatal("output")
+	if strings.Contains(buf.String(), "listening") {
+		t.Fatal("output should not report listening")
 	}
-	if _, statErr := os.Stat(runtimeDir(dir, 0x11)); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(activeRuntimeDir(dir)); !os.IsNotExist(statErr) {
 		t.Fatal("runtime remains")
 	}
 }

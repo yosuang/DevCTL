@@ -17,18 +17,12 @@ export function checkEnvelope(raw: string): ServerError | null {
     if (!Object.hasOwn(record, field)) return "unsupported_version";
   }
   if (record.v !== protocol.version) return "unsupported_version";
-  if (record.kdf !== protocol.envelope.kdf) return "unsupported_version";
   if (record.aead !== protocol.envelope.aead) return "unsupported_version";
-  if (record.m !== protocol.envelope.m) return "unsupported_version";
-  if (record.t !== protocol.envelope.t) return "unsupported_version";
-  if (record.p !== protocol.envelope.p) return "unsupported_version";
-  if (typeof record.salt !== "string" || typeof record.nonce !== "string" || typeof record.ct !== "string") {
+  if (typeof record.nonce !== "string" || typeof record.ct !== "string") {
     return "bad_request";
   }
-  const salt = decodeB64Url(record.salt);
   const nonce = decodeB64Url(record.nonce);
   const ct = decodeB64Url(record.ct);
-  if (!salt || salt.length !== protocol.envelope.salt_bytes) return "bad_request";
   if (!nonce || nonce.length !== protocol.envelope.nonce_bytes) return "bad_request";
   if (!ct || ct.length <= protocol.envelope.tag_bytes) return "bad_request";
   return null;

@@ -237,6 +237,10 @@ function renderIndex(data) {
       const nameTd = el("td");
       const nameLink = wireSpaLink(link(href, "mono file-name", item.name), href);
       nameTd.appendChild(nameLink);
+      if (item.type === "app" || item.type === "data") {
+        nameTd.appendChild(document.createTextNode(" "));
+        nameTd.appendChild(el("span", "badge mono", item.type));
+      }
       tr.appendChild(nameTd);
 
       if (hasLatest) {

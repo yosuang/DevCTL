@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/spf13/cobra"
 )
 
 func TestToolCommandsLeaveRootLoggingHookAndFlags(t *testing.T) {
@@ -63,4 +65,16 @@ func TestToolCommandsLeaveRootLoggingHookAndFlags(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(dir, "logs", "devctl.log")); statErr != nil {
 		t.Fatal("root logging did not run")
 	}
+}
+
+func commandByName(root *cobra.Command, name string) *cobra.Command {
+	if root.Name() == name {
+		return root
+	}
+	for _, child := range root.Commands() {
+		if found := commandByName(child, name); found != nil {
+			return found
+		}
+	}
+	return nil
 }

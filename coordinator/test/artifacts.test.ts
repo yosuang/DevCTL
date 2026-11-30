@@ -587,3 +587,97 @@ it("returns 404 without calling R2.list() for unlisted artifacts when root manif
   expect(fallbackBody.source).toBe("list");
   expect(fallbackBody.latest).toBeNull();
 });
+
+it("validates and propagates app/data artifact type in root and detail manifests", async () => {
+  const hash = "e".repeat(64);
+  await env.ARTIFACTS.put(
+    "manifest.json",
+    JSON.stringify({
+      schema: 1,
+      items: [
+        { name: "mihomo", latest: "v1.19.34", type: "app" },
+        { name: "mihomo-cfg", latest: "v2026.11.30", type: "data" },
+      ],
+    }),
+  );
+  await env.ARTIFACTS.put(
+    "mihomo-cfg/manifest.json",
+    JSON.stringify({
+      schema: 1,
+      name: "mihomo-cfg",
+      type: "data",
+      latest: "v2026.11.30",
+      versions: [
+        {
+          version: "v2026.11.30",
+          upstream_url: "https://github.com/MetaCubeX/meta-rules-dat",
+          files: [
+            { name: "config.template.yaml", size: 120, sha256: hash },
+            { name: "cn-domain.mrs", size: 512, sha256: hash },
+          ],
+        },
+      ],
+    }),
+  );
+
+  const rootRes = await SELF.fetch(`${ORIGIN}/artifacts`);
+  expect(rootRes.status).toBe(200);
+  expect(await rootRes.json()).toEqual({
+    source: "manifest",
+    items: [
+      { name: "mihomo", href: "/artifacts/mihomo", latest: "v1.19.34", type: "app" },
+      { name: "mihomo-cfg", href: "/artifacts/mihomo-cfg", latest: "v2026.11.30", type: "data" },
+    ],
+  });
+
+  const detailRes = await SELF.fetch(`${ORIGIN}/artifacts/mihomo-cfg`);
+  expect(detailRes.status).toBe(200);
+  expect(await detailRes.json()).toEqual({
+    name: "mihomo-cfg",
+    source: "manifest",
+    type: "data",
+    latest: "v2026.11.30",
+    versions: [
+      {
+        version: "v2026.11.30",
+        upstream_url: "https://github.com/MetaCubeX/meta-rules-dat",
+        files: [
+          {
+            name: "config.template.yaml",
+            size: 120,
+            sha256: hash,
+            download_url: "/artifacts/mihomo-cfg/v2026.11.30/config.template.yaml",
+          },
+          {
+            name: "cn-domain.mrs",
+            size: 512,
+            sha256: hash,
+            download_url: "/artifacts/mihomo-cfg/v2026.11.30/cn-domain.mrs",
+          },
+        ],
+      },
+    ],
+  });
+
+  // Invalid type falls back to list mode.
+  await env.ARTIFACTS.put("mihomo-cfg/v2026.11.30/cn-domain.mrs", "mrs");
+  await env.ARTIFACTS.put(
+    "mihomo-cfg/manifest.json",
+    JSON.stringify({
+      schema: 1,
+      name: "mihomo-cfg",
+      type: "unknown",
+      latest: "v2026.11.30",
+      versions: [
+        {
+          version: "v2026.11.30",
+          upstream_url: "https://github.com/MetaCubeX/meta-rules-dat",
+          files: [{ name: "cn-domain.mrs", size: 3, sha256: hash }],
+        },
+      ],
+    }),
+  );
+  const badTypeRes = await SELF.fetch(`${ORIGIN}/artifacts/mihomo-cfg`);
+  expect(badTypeRes.status).toBe(200);
+  expect((await badTypeRes.json() as { source: string }).source).toBe("list");
+});

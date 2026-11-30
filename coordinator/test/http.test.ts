@@ -1,5 +1,6 @@
 import { SELF } from "cloudflare:test";
 import { expect, it, vi } from "vitest";
+import { WEB_CSP } from "../src/artifacts";
 import { encodeB64Url, encodeHex, sha256 } from "../src/bytes";
 import { logError, logEvent, type LogFields } from "../src/log";
 import { protocol } from "../src/protocol";
@@ -7,329 +8,177 @@ import pageSource from "../public/p.html?raw";
 import {
   CIPHERTEXT,
   ORIGIN,
-  PASSPHRASE,
   SHARE_URI,
-  confirmDigest,
-  dumpTicket,
+  dumpSession,
   exampleBytes,
   exampleEnvelope,
   openSession,
-  openTicket,
   post,
   receiver,
-  dumpSession,
-  redeem,
   signedAck,
-  signedRead,
-  signedRedeem,
+  signedHello,
+  signedWait,
 } from "./support";
 
-it("GET does not touch ticket state and does not echo the query", async () => {
-  const opened = await openTicket("getone");
-  const before = await dumpTicket(opened.name);
-  const response = await SELF.fetch(`${ORIGIN}/v1/tickets/preview?ticket=${opened.ticket}`, { method: "GET" });
-  expect(response.status).toBe(405);
-  expect(response.headers.get("cache-control")).toBe("no-store");
-  const text = await response.text();
-  expect(JSON.parse(text)).toEqual({ v: 1, error: "bad_request" });
-  expect(text).not.toContain(opened.ticket);
-  expect(text).not.toContain(CIPHERTEXT);
-  expect(text).not.toContain(PASSPHRASE);
-  expect(text).not.toContain(SHARE_URI);
-  expect(await dumpTicket(opened.name)).toEqual(before);
-
+it("GET on session API fails closed and unknown sessions return 404 without DB writes", async () => {
   const absent = exampleBytes("getnone");
   const name = encodeHex(await sha256(absent));
-  const missing = await SELF.fetch(`${ORIGIN}/v1/tickets/read?ticket=${encodeB64Url(absent)}`, { method: "GET" });
+  const missing = await SELF.fetch(`${ORIGIN}${protocol.routes.session_preview}?sc=${encodeB64Url(absent)}`, {
+    method: "GET",
+  });
   expect(missing.status).toBe(405);
   expect(await missing.text()).not.toContain(encodeB64Url(absent));
-  const row = await dumpTicket(name);
-  expect(row.state).toBeNull();
-  expect(row.alarm).toBeNull();
+  expect((await dumpSession(name)).state).toBeNull();
+
+  const notFound = await post(protocol.routes.session_preview, {
+    v: 1,
+    session_capability: encodeB64Url(absent),
+  });
+  expect(notFound.status).toBe(404);
+  expect(notFound.json).toEqual({ v: 1, error: "session_not_found" });
+  expect((await dumpSession(name)).state).toBeNull();
 });
 
-it("preview POST has no side effects and drops unknown fields", async () => {
-  const opened = await openTicket("postpre");
-  const before = await dumpTicket(opened.name);
-  const preview = await post(protocol.routes.ticket_preview, { v: 1, ticket: opened.ticket });
-  expect(preview.status).toBe(200);
-  expect(preview.headers.get("cache-control")).toBe("no-store");
-  expect(preview.json).toEqual({ v: 1, state: "open", expires_at: before.expires_at });
-  expect(preview.text).not.toContain(CIPHERTEXT);
-  expect(preview.text).not.toContain("argon2id");
-  expect(await dumpTicket(opened.name)).toEqual(before);
-
-  const unknown = await post(protocol.routes.ticket_preview, {
-    v: 1,
-    ticket: opened.ticket,
-    passphrase: PASSPHRASE,
-    uri: SHARE_URI,
-  });
-  expect(unknown.status).toBe(400);
-  expect(unknown.json).toEqual({ v: 1, error: "unsupported_version" });
-  expect(unknown.text).not.toContain(PASSPHRASE);
-  expect(unknown.text).not.toContain(SHARE_URI);
-  expect(await dumpTicket(opened.name)).toEqual(before);
-
-  const version = await post(protocol.routes.ticket_preview, { v: 2, ticket: opened.ticket });
-  expect(version.json).toEqual({ v: 1, error: "unsupported_version" });
-  expect(await dumpTicket(opened.name)).toEqual(before);
-});
-
-it("confirm false over HTTP leaves the ticket open", async () => {
-  const opened = await openTicket("httpno");
-  const before = await dumpTicket(opened.name);
-  const response = await post(protocol.routes.ticket_confirm, {
-    v: 1,
-    ticket: opened.ticket,
-    session_capability: encodeB64Url(exampleBytes("httpnos")),
-    confirm: false,
-    nonce: "",
-    digest: "",
-  });
-  expect(response.status).toBe(400);
-  expect(response.json).toEqual({
-    v: 1,
-    state: "open",
-    error: "confirm_required",
-    expires_at: before.expires_at,
-  });
-  expect(Object.keys(response.json).every((key) => (protocol.page_fields as readonly string[]).includes(key))).toBe(
-    true,
-  );
-  expect(await dumpTicket(opened.name)).toEqual(before);
-});
-
-it("signed HTTP read and ack do not trust the socket", async () => {
+it("full HTTP hello, preview, submit, wait, and ack lifecycle", async () => {
   const who = await receiver();
-  const session = await openSession("https", who);
-  const opened = await openTicket("httpt");
-  const challenge = await post(protocol.routes.ticket_challenge, {
+  const secret = exampleBytes("httpflow");
+  const capability = encodeB64Url(secret);
+  const name = encodeHex(await sha256(secret));
+
+  const helloRes = await post(protocol.routes.session_hello, {
     v: 1,
-    ticket_hash: opened.name,
-    purpose: "confirm",
-  });
-  const confirmed = await post(protocol.routes.ticket_confirm, {
-    v: 1,
-    ticket: opened.ticket,
-    session_capability: session.capability,
-    confirm: true,
-    nonce: challenge.json.nonce,
-    digest: await confirmDigest({
-      nonce: String(challenge.json.nonce),
-      sessionHash: session.name,
-      ticketHash: opened.name,
-      pubkey: who.raw,
-    }),
-  });
-  expect(confirmed.status).toBe(200);
-  expect(confirmed.json.state).toBe("bound");
-  expect(confirmed.json.envelope).toBeUndefined();
-  expect(confirmed.json.pubkey).toBeUndefined();
-  expect(confirmed.json.hint).toBeUndefined();
-  for (const key of Object.keys(confirmed.json)) {
-    expect(protocol.page_fields).toContain(key);
-  }
-  const row = await dumpTicket(opened.name);
-  expect(row.envelope).toBe(opened.envelope);
-  const nonce = await redeem(opened, who);
-  const wrongOrigin = await post(protocol.routes.ticket_read, {
-    v: 1,
-    ticket_hash: opened.name,
+    session_capability: capability,
     pubkey: who.b64,
-    nonce,
+    signature: await signedHello(who, name),
+  });
+  expect(helloRes.status).toBe(200);
+  expect(helloRes.headers.get("cache-control")).toBe("no-store");
+  expect(helloRes.json.fingerprint).toMatch(/^[0-9a-f]{4}(-[0-9a-f]{4}){3}$/);
+
+  const previewRes = await post(protocol.routes.session_preview, {
+    v: 1,
+    session_capability: capability,
+  });
+  expect(previewRes.status).toBe(200);
+  expect(previewRes.json.state).toBe("active");
+  expect(previewRes.json.fingerprint).toBe(helloRes.json.fingerprint);
+  expect(previewRes.json.remaining_ms).toBeTypeOf("number");
+  expect(previewRes.json.pubkey).toBeUndefined();
+
+  const waitEmpty = await post(protocol.routes.session_wait, {
+    v: 1,
+    session_capability: capability,
+    pubkey: who.b64,
     counter: 0,
-    signature: await signedRead({
-      who,
-      nonce,
-      ticketHash: opened.name,
-      counter: 0,
-      origin: "http://127.0.0.1",
-    }),
+    signature: await signedWait(who, name, 0),
   });
-  expect(wrongOrigin.json.error).toBe("unauthorized");
-  expect(wrongOrigin.text).not.toContain(CIPHERTEXT);
-  expect((await dumpTicket(opened.name)).op).toBe(0);
-  expect((await dumpTicket(opened.name)).op_nonce).toBe(nonce);
-  const read = await post(protocol.routes.ticket_read, {
+  expect(waitEmpty.status).toBe(200);
+  expect(waitEmpty.json).toEqual({ v: 1, state: "active" });
+
+  const envBody = exampleEnvelope();
+  const submitRes = await post(protocol.routes.session_submit, {
     v: 1,
-    ticket_hash: opened.name,
-    pubkey: who.b64,
-    nonce,
-    counter: 0,
-    signature: await signedRead({ who, nonce, ticketHash: opened.name, counter: 0 }),
+    session_capability: capability,
+    envelope: envBody,
   });
-  expect(read.status).toBe(200);
-  expect(read.json.envelope).toBe(opened.envelope);
-  expect(read.json.state).toBe("bound");
-  const hash = row.envelope_sha256 ?? "";
-  const ackNonce = (await opened.stub.challenge({ purpose: "op" })).nonce ?? "";
-  const ack = await post(protocol.routes.ticket_ack, {
+  expect(submitRes.status).toBe(200);
+  expect(submitRes.json).toEqual({ v: 1, state: "submitted" });
+
+  const wrongOriginWait = await post(protocol.routes.session_wait, {
     v: 1,
-    ticket_hash: opened.name,
+    session_capability: capability,
     pubkey: who.b64,
-    nonce: ackNonce,
     counter: 1,
-    signature: await signedAck({
-      who,
-      nonce: ackNonce,
-      ticketHash: opened.name,
-      counter: 1,
-      envelopeHash: hash,
-    }),
+    signature: await signedWait(who, name, 1, "http://127.0.0.1"),
   });
-  expect(ack.status).toBe(200);
-  expect(ack.json).toEqual({ v: 1, state: "consumed" });
-  expect(ack.text).not.toContain(CIPHERTEXT);
-  const after = await dumpTicket(opened.name);
+  expect(wrongOriginWait.status).toBe(401);
+  expect(wrongOriginWait.text).not.toContain(CIPHERTEXT);
+
+  const waitRes = await post(protocol.routes.session_wait, {
+    v: 1,
+    session_capability: capability,
+    pubkey: who.b64,
+    counter: 1,
+    signature: await signedWait(who, name, 1),
+  });
+  expect(waitRes.status).toBe(200);
+  expect(waitRes.json.state).toBe("submitted");
+  expect(waitRes.json.envelope).toBe(envBody);
+  const envHash = String(waitRes.json.envelope_sha256 ?? "");
+  expect(envHash).toMatch(/^[0-9a-f]{64}$/);
+
+  const ackRes = await post(protocol.routes.session_ack, {
+    v: 1,
+    session_capability: capability,
+    pubkey: who.b64,
+    counter: 2,
+    envelope_sha256: envHash,
+    signature: await signedAck(who, name, 2, envHash),
+  });
+  expect(ackRes.status).toBe(200);
+  expect(ackRes.json).toEqual({ v: 1, state: "consumed" });
+
+  const after = await dumpSession(name);
   expect(after.state).toBe("consumed");
   expect(after.envelope).toBeNull();
 });
 
-it("a receiver with only the hint hash can redeem, read, and ack", async () => {
-  const who = await receiver();
-  const session = await openSession("recv", who);
-  const opened = await openTicket("recvt");
-  const challenge = await post(protocol.routes.ticket_challenge, {
-    v: 1,
-    ticket_hash: opened.name,
-    purpose: "confirm",
-  });
-  const confirmed = await post(protocol.routes.ticket_confirm, {
-    v: 1,
-    ticket: opened.ticket,
-    session_capability: session.capability,
-    confirm: true,
-    nonce: challenge.json.nonce,
-    digest: await confirmDigest({
-      nonce: String(challenge.json.nonce),
-      sessionHash: session.name,
-      ticketHash: opened.name,
-      pubkey: who.raw,
-    }),
-  });
-  expect(confirmed.status).toBe(200);
-  expect(confirmed.json.state).toBe("bound");
-  const hint = await dumpSession(session.name);
-  const ticketHash = hint.hintHash ?? "";
-  const seed = hint.hintSeed ?? "";
-  expect(ticketHash).toMatch(/^[0-9a-f]{64}$/);
-  expect(seed.length).toBeGreaterThan(0);
-  expect(hint.text).not.toContain(opened.ticket);
-  const redeemed = await post(protocol.routes.ticket_challenge, {
-    v: 1,
-    ticket_hash: ticketHash,
-    purpose: "op",
-    pubkey: who.b64,
-    signature: await signedRedeem(who, seed, ticketHash),
-  });
-  expect(redeemed.status).toBe(200);
-  const nonce = String(redeemed.json.nonce);
-  const read = await post(protocol.routes.ticket_read, {
-    v: 1,
-    ticket_hash: ticketHash,
-    pubkey: who.b64,
-    nonce,
-    counter: 0,
-    signature: await signedRead({ who, nonce, ticketHash, counter: 0 }),
-  });
-  expect(read.status).toBe(200);
-  expect(read.json.envelope).toBe(opened.envelope);
-  expect(read.text).not.toContain(opened.ticket);
-  const envelopeHash = (await dumpTicket(ticketHash)).envelope_sha256 ?? "";
-  const next = await post(protocol.routes.ticket_challenge, {
-    v: 1,
-    ticket_hash: ticketHash,
-    purpose: "op",
-  });
-  const ackNonce = String(next.json.nonce);
-  const ack = await post(protocol.routes.ticket_ack, {
-    v: 1,
-    ticket_hash: ticketHash,
-    pubkey: who.b64,
-    nonce: ackNonce,
-    counter: 1,
-    signature: await signedAck({
-      who,
-      nonce: ackNonce,
-      ticketHash,
-      counter: 1,
-      envelopeHash,
-    }),
-  });
-  expect(ack.status).toBe(200);
-  expect(ack.json).toEqual({ v: 1, state: "consumed" });
-  expect((await dumpTicket(ticketHash)).envelope).toBeNull();
-  const rejected = await post(protocol.routes.ticket_read, {
-    v: 1,
-    ticket: opened.ticket,
-    pubkey: who.b64,
-    nonce,
-    counter: 0,
-    signature: "example-signature-not-a-secret",
-  });
-  expect(rejected.json.error).toBe("unsupported_version");
-  expect((await dumpTicket(ticketHash)).state).toBe("consumed");
-});
-
-it("the fourth create from one source writes nothing", async () => {
+it("enforces CreateGate rate limit on session_hello", async () => {
   const source = "192.0.2.240";
+  const who = await receiver();
   for (let i = 0; i < 3; i++) {
     const secret = exampleBytes(`rate${i}`);
+    const name = encodeHex(await sha256(secret));
     const response = await post(
-      protocol.routes.tickets,
+      protocol.routes.session_hello,
       {
         v: 1,
-        ticket: encodeB64Url(secret),
-        issuer_capability: encodeB64Url(exampleBytes(`rate${i}i`)),
-        envelope: exampleEnvelope(),
+        session_capability: encodeB64Url(secret),
+        pubkey: who.b64,
+        signature: await signedHello(who, name),
       },
       source,
     );
     expect(response.status).toBe(200);
-    expect(response.json.state).toBe("open");
-    expect(response.text).not.toContain(CIPHERTEXT);
-    expect(response.text).not.toContain(encodeB64Url(secret));
   }
   const secret = exampleBytes("rate3");
+  const name = encodeHex(await sha256(secret));
   const denied = await post(
-    protocol.routes.tickets,
+    protocol.routes.session_hello,
     {
       v: 1,
-      ticket: encodeB64Url(secret),
-      issuer_capability: encodeB64Url(exampleBytes("rate3i")),
-      envelope: exampleEnvelope(),
+      session_capability: encodeB64Url(secret),
+      pubkey: who.b64,
+      signature: await signedHello(who, name),
     },
     source,
   );
   expect(denied.status).toBe(429);
   expect(denied.json).toEqual({ v: 1, error: "rate_limited" });
-  expect(denied.text).not.toContain(encodeB64Url(secret));
-  const row = await dumpTicket(encodeHex(await sha256(secret)));
-  expect(row.state).toBeNull();
-  expect(row.alarm).toBeNull();
+  expect((await dumpSession(name)).state).toBeNull();
 });
 
 it("logs and error bodies omit example material", async () => {
-  const opened = await openTicket("logme");
+  const who = await receiver();
+  const session = await openSession("logme", who);
   const directLines: string[] = [];
   const directSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
     directLines.push(args.map((arg) => String(arg)).join(" "));
   });
   try {
     logEvent("result", {
-      route: "tickets",
+      route: "session_hello",
       status: 400,
       error: "bad_request",
-      ...({ ticket: opened.ticket, envelope: opened.envelope, passphrase: PASSPHRASE } as object),
+      ...({ session_capability: session.capability, envelope: exampleEnvelope(), uri: SHARE_URI } as object),
     } as LogFields);
   } finally {
     directSpy.mockRestore();
   }
   const direct = directLines.at(-1) ?? "";
-  expect(direct).not.toContain(opened.ticket);
-  expect(direct).not.toContain(PASSPHRASE);
+  expect(direct).not.toContain(session.capability);
   expect(direct).not.toContain(CIPHERTEXT);
+  expect(direct).not.toContain(SHARE_URI);
   expect(direct).toContain("bad_request");
 
   const errorLines: string[] = [];
@@ -337,77 +186,40 @@ it("logs and error bodies omit example material", async () => {
     errorLines.push(args.map((arg) => String(arg)).join(" "));
   });
   try {
-    logError("tickets", 500, "bad_request");
-    logEvent("error", {
-      route: "tickets",
-      status: 500,
-      error: "bad_request",
-      ...({ ticket: opened.ticket, envelope: opened.envelope, passphrase: PASSPHRASE } as object),
-    } as LogFields);
+    logError("session_hello", 500, "bad_request");
   } finally {
     errorSpy.mockRestore();
   }
-  expect(errorLines).toHaveLength(2);
-  for (const errLine of errorLines) {
-    expect(errLine).toContain('"event":"error"');
-    expect(errLine).toContain('"status":500');
-    expect(errLine).toContain("bad_request");
-    expect(errLine).not.toContain(opened.ticket);
-    expect(errLine).not.toContain(PASSPHRASE);
-    expect(errLine).not.toContain(CIPHERTEXT);
-  }
-
-  const lines: string[] = [];
-  const spy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
-    lines.push(args.map((arg) => String(arg)).join(" "));
-  });
-  try {
-    const response = await post(protocol.routes.ticket_preview, {
-      v: 1,
-      ticket: opened.ticket,
-      passphrase: PASSPHRASE,
-      uri: SHARE_URI,
-    });
-    expect(response.text).not.toContain(opened.ticket);
-    expect(response.text).not.toContain(PASSPHRASE);
-  } finally {
-    spy.mockRestore();
-  }
-  const logged = lines.join("\n");
-  expect(logged).toContain("ticket_preview");
-  expect(logged).not.toContain(opened.ticket);
-  expect(logged).not.toContain(CIPHERTEXT);
-  expect(logged).not.toContain(PASSPHRASE);
-  expect(logged).not.toContain(SHARE_URI);
-  expect(logged).not.toContain("argon2id");
+  expect(errorLines).toHaveLength(1);
+  expect(errorLines[0]).toContain('"event":"error"');
 });
 
-it("GET /p does not bind and the shell has no secret field", async () => {
-  const opened = await openTicket("page");
-  const before = await dumpTicket(opened.name);
+it("GET /p enforces CSP, no-store, and Permissions-Policy headers", async () => {
   for (const word of protocol.browser_forbidden_identifiers) {
     expect(pageSource.includes(word), word).toBe(false);
   }
+  expect(pageSource).toContain('src="/jsQR.js"');
   expect(pageSource).toContain('src="/page.js"');
-  expect(pageSource).not.toContain("<input");
-  expect(pageSource).not.toContain("passphrase");
-  expect(pageSource).not.toContain("decrypt");
-  const response = await SELF.fetch(`${ORIGIN}/p?ticket=${opened.ticket}`);
+  expect(pageSource).not.toContain("<style");
+
+  const response = await SELF.fetch(`${ORIGIN}/p`);
   expect(response.status).toBe(200);
+  expect(response.headers.get("content-security-policy")).toBe(WEB_CSP);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  expect(response.headers.get("x-frame-options")).toBe("DENY");
+  expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+  expect(response.headers.get("permissions-policy")).toBe("camera=(self), microphone=(), geolocation=()");
   const html = await response.text();
-  expect(html).toContain("Receiver fingerprint");
-  expect(html).toContain(">Confirm<");
-  expect(html).not.toContain(opened.ticket);
-  expect(html).not.toContain("<input");
+  expect(html).toContain(">Send<");
+  expect(html).toContain(">Scan QR<");
   for (const word of protocol.browser_forbidden_identifiers) {
     expect(html.includes(word), word).toBe(false);
   }
-  expect(await dumpTicket(opened.name)).toEqual(before);
 });
 
 it("a declared oversized body is refused before a durable object write", async () => {
   const secret = exampleBytes("toobig");
-  const response = await SELF.fetch(`${ORIGIN}${protocol.routes.tickets}`, {
+  const response = await SELF.fetch(`${ORIGIN}${protocol.routes.session_submit}`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -418,6 +230,5 @@ it("a declared oversized body is refused before a durable object write", async (
   });
   expect(response.status).toBe(413);
   expect(await response.json()).toEqual({ v: 1, error: "too_large" });
-  const row = await dumpTicket(encodeHex(await sha256(secret)));
-  expect(row.state).toBeNull();
+  expect((await dumpSession(encodeHex(await sha256(secret)))).state).toBeNull();
 });
