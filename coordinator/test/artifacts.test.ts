@@ -1,6 +1,6 @@
 import { env, SELF } from "cloudflare:test";
 import { beforeEach, expect, it } from "vitest";
-import { isSafeHttpsUrl, parseArtifactPath, WEB_CSP } from "../src/artifacts";
+import { handleArtifacts, isSafeHttpsUrl, parseArtifactPath, WEB_CSP } from "../src/artifacts";
 import artifactsSource from "../src/artifacts.ts?raw";
 import homeScriptSource from "../public/home.js?raw";
 import artifactsScriptSource from "../public/artifacts.js?raw";
@@ -518,4 +518,72 @@ it("rejects non-https upstream_url values in manifests and fails closed when no 
   const body = JSON.parse(bodyText) as { source: string; latest: null };
   expect(body.source).toBe("list");
   expect(body.latest).toBeNull();
+});
+
+it("returns 404 without calling R2.list() for unlisted artifacts when root manifest exists", async () => {
+  await env.ARTIFACTS.put(
+    "manifest.json",
+    JSON.stringify({
+      schema: 1,
+      items: [
+        { name: "mihomo", latest: "v1.19.34" },
+        { name: "pi", latest: "v1.7.0" },
+      ],
+    }),
+  );
+  await env.ARTIFACTS.put("other/v1.0.0/other.bin", "other");
+  await env.ARTIFACTS.put("mihomo/manifest.json", "{broken");
+  await env.ARTIFACTS.put("mihomo/v1.19.34/mihomo-darwin-arm64-v1.19.34.gz", "bin-data");
+
+  const unknownRes = await SELF.fetch(`${ORIGIN}/artifacts/unknown`);
+  expect(unknownRes.status).toBe(404);
+  expect(unknownRes.headers.get("cache-control")).toBe("no-store");
+  expect(unknownRes.headers.get("vary")).toBe("Accept");
+  expect(await unknownRes.json()).toEqual({ error: "not_found" });
+
+  const unlistedRes = await SELF.fetch(`${ORIGIN}/artifacts/other`);
+  expect(unlistedRes.status).toBe(404);
+  expect(unlistedRes.headers.get("cache-control")).toBe("no-store");
+  expect(unlistedRes.headers.get("vary")).toBe("Accept");
+  expect(await unlistedRes.json()).toEqual({ error: "not_found" });
+
+  const headUnknown = await SELF.fetch(`${ORIGIN}/artifacts/unknown`, { method: "HEAD" });
+  expect(headUnknown.status).toBe(404);
+
+  let listCalls = 0;
+  const spyBucket = {
+    get: (...args: Parameters<R2Bucket["get"]>) => env.ARTIFACTS.get(...args),
+    head: (...args: Parameters<R2Bucket["head"]>) => env.ARTIFACTS.head(...args),
+    list: (...args: Parameters<R2Bucket["list"]>) => {
+      listCalls += 1;
+      return env.ARTIFACTS.list(...args);
+    },
+  } as unknown as R2Bucket;
+
+  const spyUnknown = await handleArtifacts(
+    new Request(`${ORIGIN}/artifacts/unknown`),
+    new URL(`${ORIGIN}/artifacts/unknown`),
+    spyBucket,
+  );
+  expect(spyUnknown.status).toBe(404);
+  expect(listCalls).toBe(0);
+
+  const spyUnlisted = await handleArtifacts(
+    new Request(`${ORIGIN}/artifacts/other`),
+    new URL(`${ORIGIN}/artifacts/other`),
+    spyBucket,
+  );
+  expect(spyUnlisted.status).toBe(404);
+  expect(listCalls).toBe(0);
+
+  const spyListedFallback = await handleArtifacts(
+    new Request(`${ORIGIN}/artifacts/mihomo`),
+    new URL(`${ORIGIN}/artifacts/mihomo`),
+    spyBucket,
+  );
+  expect(spyListedFallback.status).toBe(200);
+  expect(listCalls).toBe(1);
+  const fallbackBody = (await spyListedFallback.json()) as { source: string; latest: null };
+  expect(fallbackBody.source).toBe("list");
+  expect(fallbackBody.latest).toBeNull();
 });

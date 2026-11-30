@@ -400,6 +400,11 @@ async function handleArtifactDetail(method: string, name: string, bucket: R2Buck
       method === "HEAD",
     );
   }
+  const rootRaw = await readManifestJson(bucket, "manifest.json");
+  const rootItems = rootRaw !== null ? parseRootManifest(rootRaw) : null;
+  if (rootItems !== null && !rootItems.some((item) => item.name === name)) {
+    return jsonError("not_found", 404);
+  }
   return handleArtifactDetailList(method, name, bucket);
 }
 
