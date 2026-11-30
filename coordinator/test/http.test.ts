@@ -1,7 +1,7 @@
 import { SELF } from "cloudflare:test";
 import { expect, it, vi } from "vitest";
 import { encodeB64Url, encodeHex, sha256 } from "../src/bytes";
-import { clearLogs, logEvent, recentLogs, type LogFields } from "../src/log";
+import { logError, logEvent, type LogFields } from "../src/log";
 import { protocol } from "../src/protocol";
 import pageSource from "../public/p.html?raw";
 import {
@@ -311,19 +311,51 @@ it("the fourth create from one source writes nothing", async () => {
 });
 
 it("logs and error bodies omit example material", async () => {
-  clearLogs();
   const opened = await openTicket("logme");
-  logEvent("result", {
-    route: "tickets",
-    status: 400,
-    error: "bad_request",
-    ...({ ticket: opened.ticket, envelope: opened.envelope, passphrase: PASSPHRASE } as object),
-  } as LogFields);
-  const direct = recentLogs().at(-1) ?? "";
+  const directLines: string[] = [];
+  const directSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+    directLines.push(args.map((arg) => String(arg)).join(" "));
+  });
+  try {
+    logEvent("result", {
+      route: "tickets",
+      status: 400,
+      error: "bad_request",
+      ...({ ticket: opened.ticket, envelope: opened.envelope, passphrase: PASSPHRASE } as object),
+    } as LogFields);
+  } finally {
+    directSpy.mockRestore();
+  }
+  const direct = directLines.at(-1) ?? "";
   expect(direct).not.toContain(opened.ticket);
   expect(direct).not.toContain(PASSPHRASE);
   expect(direct).not.toContain(CIPHERTEXT);
   expect(direct).toContain("bad_request");
+
+  const errorLines: string[] = [];
+  const errorSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+    errorLines.push(args.map((arg) => String(arg)).join(" "));
+  });
+  try {
+    logError("tickets", 500, "bad_request");
+    logEvent("error", {
+      route: "tickets",
+      status: 500,
+      error: "bad_request",
+      ...({ ticket: opened.ticket, envelope: opened.envelope, passphrase: PASSPHRASE } as object),
+    } as LogFields);
+  } finally {
+    errorSpy.mockRestore();
+  }
+  expect(errorLines).toHaveLength(2);
+  for (const errLine of errorLines) {
+    expect(errLine).toContain('"event":"error"');
+    expect(errLine).toContain('"status":500');
+    expect(errLine).toContain("bad_request");
+    expect(errLine).not.toContain(opened.ticket);
+    expect(errLine).not.toContain(PASSPHRASE);
+    expect(errLine).not.toContain(CIPHERTEXT);
+  }
 
   const lines: string[] = [];
   const spy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {

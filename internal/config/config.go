@@ -12,7 +12,7 @@ import (
 
 const (
 	AppName            = "devctl"
-	DefaultCoordinator = "https://devctl-coordinator.yosuang.workers.dev"
+	DefaultCoordinator = "https://devctl.yujian.dev"
 )
 
 type Config struct {

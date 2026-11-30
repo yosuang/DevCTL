@@ -12,7 +12,7 @@ import {
   readBody,
   textField,
 } from "./http";
-import { logResult, routeName } from "./log";
+import { logError, logResult, routeName } from "./log";
 import { errorStatus, protocol, type PageResult, type ServerError } from "./protocol";
 import type { TicketResult } from "./ticket";
 
@@ -307,8 +307,8 @@ export default {
       logResult(routeName(url.pathname), response.status, error);
       return response;
     } catch {
-      logResult(routeName(url.pathname), protocol.error_status.bad_request, "bad_request");
-      return errorResponse("bad_request");
+      logError(routeName(url.pathname), 500, "bad_request");
+      return errorResponse("bad_request", 500);
     }
   },
-};
+} satisfies ExportedHandler<Env>;

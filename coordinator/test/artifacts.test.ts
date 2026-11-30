@@ -135,7 +135,7 @@ it("streams R2 files with HEAD, Range (206/416), and ETag (304) support", async 
   expect(fullRes.headers.get("content-length")).toBe("10");
   expect(fullRes.headers.get("content-disposition")).toBe('attachment; filename="pi-darwin-arm64.tar.gz"');
   expect(fullRes.headers.get("accept-ranges")).toBe("bytes");
-  expect(fullRes.headers.get("cache-control")).toBe("public, max-age=3600");
+  expect(fullRes.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
   expect(fullRes.headers.get("x-content-type-options")).toBe("nosniff");
   expect(fullRes.headers.get("x-frame-options")).toBe("DENY");
   const etag = fullRes.headers.get("etag") ?? "";
