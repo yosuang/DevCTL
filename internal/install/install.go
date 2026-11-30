@@ -39,7 +39,7 @@ type Result struct {
 	SHA256   string
 }
 
-// Run downloads, verifies, extracts, and installs mihomo or pi into <ConfigDir>/apps.
+// Run downloads, verifies, extracts, and installs mihomo or pi into <ConfigDir>/apps/<tool>.
 func Run(ctx context.Context, opts Options) (*Result, error) {
 	tool := strings.ToLower(strings.TrimSpace(opts.Tool))
 	if tool != "mihomo" && tool != "pi" {
@@ -112,23 +112,23 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		return nil, err
 	}
 
-	destBin := filepath.Join(opts.ConfigDir, "apps", singleBin)
-	if err := placeInstalled(extracted, extractDir, binPath, destBin, opts.ConfigDir, tool, ver.Version, goos); err != nil {
+	installedBin, err := placeInstalled(extracted, extractDir, binPath, opts.ConfigDir, tool, goos)
+	if err != nil {
 		return nil, err
 	}
 
 	res := &Result{
 		Tool:     tool,
 		Version:  ver.Version,
-		Path:     destBin,
+		Path:     installedBin,
 		FileName: matched.Name,
 		SHA256:   actualSHA,
 	}
-	writeSummary(opts.Out, opts.ConfigDir, res)
+	writeSummary(opts.Out, res)
 	return res, nil
 }
 
-// EnsureApp returns the installed app binary path under <ConfigDir>/apps,
+// EnsureApp returns the installed app binary path under <ConfigDir>/apps/<tool>,
 // installing it from the Artifact Gateway if missing or not executable.
 func EnsureApp(ctx context.Context, opts Options) (string, error) {
 	tool := strings.ToLower(strings.TrimSpace(opts.Tool))
@@ -142,7 +142,7 @@ func EnsureApp(ctx context.Context, opts Options) (string, error) {
 	if goos == "" {
 		goos = runtime.GOOS
 	}
-	destBin := filepath.Join(opts.ConfigDir, "apps", executableName(tool, goos))
+	destBin := appBinaryPath(opts.ConfigDir, tool, goos)
 	if isInstalledApp(destBin, goos) {
 		return destBin, nil
 	}
@@ -295,28 +295,46 @@ func executableName(tool, goos string) string {
 	return tool
 }
 
-func placeInstalled(extracted []string, extractDir, binPath, destBin, configDir, tool, version, goos string) error {
+func appDir(configDir, tool string) string {
+	return filepath.Join(configDir, "apps", tool)
+}
+
+func appBinaryPath(configDir, tool, goos string) string {
+	return filepath.Join(appDir(configDir, tool), executableName(tool, goos))
+}
+
+func placeInstalled(extracted []string, extractDir, binPath, configDir, tool, goos string) (string, error) {
 	runtimeCount := 0
 	for _, p := range extracted {
 		if !isDocFile(p) {
 			runtimeCount++
 		}
 	}
-	if runtimeCount <= 1 || goos == "windows" {
-		return artifact.AtomicInstallFile(binPath, destBin, 0o755)
+	targetAppDir := appDir(configDir, tool)
+	if runtimeCount <= 1 {
+		destBin := appBinaryPath(configDir, tool, goos)
+		if err := artifact.AtomicInstallFile(binPath, destBin, 0o755); err != nil {
+			return "", err
+		}
+		return destBin, nil
 	}
 
-	relBin, err := filepath.Rel(extractDir, binPath)
+	copyRoot := stripCommonTopDir(extractDir, extracted)
+	relBin, err := filepath.Rel(copyRoot, binPath)
 	if err != nil {
-		return err
+		return "", err
 	}
-	toolsRoot := filepath.Join(configDir, "tools", tool)
-	if err := os.MkdirAll(toolsRoot, 0o755); err != nil {
-		return err
+	if relBin == "." || strings.HasPrefix(relBin, "..") {
+		return "", fmt.Errorf("binary %q escapes bundle root", binPath)
 	}
-	stageDir, err := os.MkdirTemp(toolsRoot, version+".tmp-*")
+
+	appsRoot := filepath.Join(configDir, "apps")
+	if err := os.MkdirAll(appsRoot, 0o755); err != nil {
+		return "", err
+	}
+	stageDir, err := os.MkdirTemp(appsRoot, "."+tool+".tmp-*")
 	if err != nil {
-		return err
+		return "", err
 	}
 	cleanupStage := true
 	defer func() {
@@ -326,40 +344,76 @@ func placeInstalled(extracted []string, extractDir, binPath, destBin, configDir,
 	}()
 
 	for _, src := range extracted {
-		rel, err := filepath.Rel(extractDir, src)
+		rel, err := filepath.Rel(copyRoot, src)
 		if err != nil {
-			return err
+			return "", err
 		}
 		info, err := os.Stat(src)
 		if err != nil {
-			return err
+			return "", err
+		}
+		mode := info.Mode() & 0o777
+		if rel == relBin {
+			mode = 0o755
 		}
 		dst := filepath.Join(stageDir, rel)
-		if err := artifact.AtomicInstallFile(src, dst, info.Mode()&0o777); err != nil {
-			return err
+		if err := artifact.AtomicInstallFile(src, dst, mode); err != nil {
+			return "", err
 		}
 	}
 
-	bundleDir := filepath.Join(toolsRoot, version)
-	_ = os.RemoveAll(bundleDir)
-	if err := os.Rename(stageDir, bundleDir); err != nil {
-		return err
+	if err := swapAppDir(stageDir, targetAppDir); err != nil {
+		return "", err
 	}
 	cleanupStage = false
+	return filepath.Join(targetAppDir, relBin), nil
+}
 
-	targetInBundle := filepath.Join(bundleDir, relBin)
-	if err := os.Chmod(targetInBundle, 0o755); err != nil {
+func stripCommonTopDir(extractDir string, extracted []string) string {
+	if len(extracted) == 0 {
+		return extractDir
+	}
+	commonTop := ""
+	for _, p := range extracted {
+		rel, err := filepath.Rel(extractDir, p)
+		if err != nil {
+			return extractDir
+		}
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		if len(parts) < 2 || parts[0] == "" || parts[0] == "." || parts[0] == ".." {
+			return extractDir
+		}
+		if commonTop == "" {
+			commonTop = parts[0]
+		} else if parts[0] != commonTop {
+			return extractDir
+		}
+	}
+	if commonTop == "" {
+		return extractDir
+	}
+	return filepath.Join(extractDir, commonTop)
+}
+
+func swapAppDir(stageDir, targetAppDir string) error {
+	_, statErr := os.Stat(targetAppDir)
+	if errors.Is(statErr, os.ErrNotExist) {
+		return os.Rename(stageDir, targetAppDir)
+	}
+	if statErr != nil {
+		return statErr
+	}
+	backupDir := stageDir + ".old"
+	_ = os.RemoveAll(backupDir)
+	if err := os.Rename(targetAppDir, backupDir); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(destBin), 0o755); err != nil {
+	if err := os.Rename(stageDir, targetAppDir); err != nil {
+		_ = os.Rename(backupDir, targetAppDir)
 		return err
 	}
-	tmpLink := destBin + ".link-tmp"
-	_ = os.Remove(tmpLink)
-	if err := os.Symlink(targetInBundle, tmpLink); err != nil {
-		return err
-	}
-	return os.Rename(tmpLink, destBin)
+	_ = os.RemoveAll(backupDir)
+	return nil
 }
 
 func isDocFile(path string) bool {
@@ -372,25 +426,10 @@ func isDocFile(path string) bool {
 		strings.HasSuffix(lower, ".txt")
 }
 
-func writeSummary(out io.Writer, configDir string, res *Result) {
+func writeSummary(out io.Writer, res *Result) {
 	if out == nil {
 		return
 	}
 	fmt.Fprintf(out, "installed %s %s -> %s\n", res.Tool, res.Version, res.Path)
 	fmt.Fprintf(out, "sha256: %s (verified)\n", res.SHA256)
-
-	appsDir := filepath.Join(configDir, "apps")
-	if !pathContains(os.Getenv("PATH"), appsDir) {
-		fmt.Fprintf(out, "note: add %s to your PATH to run %s directly\n", appsDir, res.Tool)
-	}
-}
-
-func pathContains(envPath, dir string) bool {
-	cleanDir := filepath.Clean(dir)
-	for _, entry := range filepath.SplitList(envPath) {
-		if filepath.Clean(entry) == cleanDir {
-			return true
-		}
-	}
-	return false
 }
