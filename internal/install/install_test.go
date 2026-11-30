@@ -10,6 +10,7 @@ import (
 	"devctl/internal/artifact"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -34,6 +35,12 @@ func TestRunInstallMihomoAndPi(t *testing.T) {
 		"mihomo-windows-amd64-compatible.exe": []byte("win-mihomo"),
 	})
 	winSum := sha256Hex(winZip)
+
+	piWinZip := zipBytes(t, map[string][]byte{
+		"pi/pi.exe":       []byte("win-pi-binary"),
+		"pi/package.json": []byte(`{"name":"pi","os":"windows"}`),
+	})
+	piWinSum := sha256Hex(piWinZip)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -81,11 +88,20 @@ func TestRunInstallMihomoAndPi(t *testing.T) {
 							SHA256:      piSum,
 							DownloadURL: "/artifacts/pi/v1.7.0/pi-linux-x64.tar.gz",
 						},
+						{
+							Name:        "pi-windows-x64.zip",
+							OS:          "windows",
+							Arch:        "amd64",
+							SHA256:      piWinSum,
+							DownloadURL: "/artifacts/pi/v1.7.0/pi-windows-x64.zip",
+						},
 					},
 				}},
 			})
 		case "/artifacts/pi/v1.7.0/pi-linux-x64.tar.gz":
 			_, _ = w.Write(piTgz)
+		case "/artifacts/pi/v1.7.0/pi-windows-x64.zip":
+			_, _ = w.Write(piWinZip)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -107,10 +123,14 @@ func TestRunInstallMihomoAndPi(t *testing.T) {
 	if err != nil {
 		t.Fatalf("install mihomo failed: %v", err)
 	}
-	if resM.SHA256 != mihomoSum || !strings.Contains(out.String(), "(verified)") {
+	wantMPath := filepath.Join(cfgDir, "apps", "mihomo", "mihomo")
+	if resM.SHA256 != mihomoSum || resM.Path != wantMPath || !strings.Contains(out.String(), "(verified)") {
 		t.Fatalf("unexpected mihomo result: %+v, out=%q", resM, out.String())
 	}
-	gotM, err := os.ReadFile(filepath.Join(cfgDir, "apps", "mihomo"))
+	if strings.Contains(out.String(), "to your PATH") {
+		t.Fatalf("unexpected PATH note in output: %q", out.String())
+	}
+	gotM, err := os.ReadFile(wantMPath)
 	if err != nil || string(gotM) != "mihomo-binary" {
 		t.Fatalf("installed mihomo = %q, %v", gotM, err)
 	}
@@ -128,15 +148,19 @@ func TestRunInstallMihomoAndPi(t *testing.T) {
 	if err != nil {
 		t.Fatalf("install pi failed: %v", err)
 	}
-	if resP.SHA256 != piSum {
+	wantPPath := filepath.Join(cfgDir, "apps", "pi", "pi")
+	if resP.SHA256 != piSum || resP.Path != wantPPath {
 		t.Fatalf("unexpected pi result: %+v", resP)
 	}
-	gotP, err := os.ReadFile(filepath.Join(cfgDir, "apps", "pi"))
+	gotP, err := os.ReadFile(wantPPath)
 	if err != nil || string(gotP) != "pi-binary" {
 		t.Fatalf("installed pi = %q, %v", gotP, err)
 	}
-	if _, err := os.Stat(filepath.Join(cfgDir, "tools", "pi", "v1.7.0", "pi", "package.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(cfgDir, "apps", "pi", "package.json")); err != nil {
 		t.Fatalf("expected bundle sibling file: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cfgDir, "tools")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no legacy tools directory, got err=%v", err)
 	}
 
 	// Windows zip install for mihomo
@@ -150,9 +174,33 @@ func TestRunInstallMihomoAndPi(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("install mihomo windows failed: %v", err)
 	}
-	gotWin, err := os.ReadFile(filepath.Join(cfgDir, "apps", "mihomo.exe"))
+	gotWin, err := os.ReadFile(filepath.Join(cfgDir, "apps", "mihomo", "mihomo.exe"))
 	if err != nil || string(gotWin) != "win-mihomo" {
 		t.Fatalf("installed win mihomo = %q, %v", gotWin, err)
+	}
+
+	// Windows multi-file zip install for pi (no symlinks)
+	resPiWin, err := Run(context.Background(), Options{
+		Coordinator: srv.URL,
+		ConfigDir:   cfgDir,
+		Tool:        "pi",
+		GOOS:        "windows",
+		GOARCH:      "amd64",
+		HTTPClient:  srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("install pi windows failed: %v", err)
+	}
+	wantPiWinPath := filepath.Join(cfgDir, "apps", "pi", "pi.exe")
+	if resPiWin.Path != wantPiWinPath {
+		t.Fatalf("unexpected win pi path: %q", resPiWin.Path)
+	}
+	gotPiWin, err := os.ReadFile(wantPiWinPath)
+	if err != nil || string(gotPiWin) != "win-pi-binary" {
+		t.Fatalf("installed win pi = %q, %v", gotPiWin, err)
+	}
+	if _, err := os.Stat(filepath.Join(cfgDir, "apps", "pi", "package.json")); err != nil {
+		t.Fatalf("expected win bundle sibling file: %v", err)
 	}
 
 	// Bad explicit sha256 fails
@@ -329,7 +377,7 @@ func TestEnsureAppAndDownloadData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureApp first call failed: %v", err)
 	}
-	if binPath != filepath.Join(cfgDir, "apps", "mihomo") || mihomoHits != 1 {
+	if binPath != filepath.Join(cfgDir, "apps", "mihomo", "mihomo") || mihomoHits != 1 {
 		t.Fatalf("EnsureApp = %q, hits=%d", binPath, mihomoHits)
 	}
 	// Second call finds installed binary without hitting coordinator.
@@ -378,6 +426,71 @@ func TestEnsureAppAndDownloadData(t *testing.T) {
 		HTTPClient:  srv.Client(),
 	}); err == nil || !strings.Contains(err.Error(), "expected \"data\"") {
 		t.Fatalf("expected type mismatch error, got %v", err)
+	}
+}
+
+func TestRunInstallReplacesExistingBundle(t *testing.T) {
+	piTgz := tarGzBytes(t, map[string][]byte{
+		"pi/pi":           []byte("new-pi"),
+		"pi/package.json": []byte(`{"name":"pi"}`),
+	})
+	piSum := sha256Hex(piTgz)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/artifacts/pi":
+			_ = json.NewEncoder(w).Encode(artifact.Detail{
+				Name:   "pi",
+				Source: "manifest",
+				Type:   artifact.TypeApp,
+				Latest: "v1.7.0",
+				Versions: []artifact.Version{{
+					Version: "v1.7.0",
+					Files: []artifact.File{{
+						Name:        "pi-linux-x64.tar.gz",
+						OS:          "linux",
+						Arch:        "amd64",
+						DownloadURL: "/artifacts/pi/v1.7.0/pi-linux-x64.tar.gz",
+						SHA256:      piSum,
+					}},
+				}},
+			})
+		case "/artifacts/pi/v1.7.0/pi-linux-x64.tar.gz":
+			_, _ = w.Write(piTgz)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfgDir := t.TempDir()
+	piDir := filepath.Join(cfgDir, "apps", "pi")
+	if err := os.MkdirAll(piDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(piDir, "stale.txt"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	resPi, err := Run(t.Context(), Options{
+		Coordinator: srv.URL,
+		ConfigDir:   cfgDir,
+		Tool:        "pi",
+		GOOS:        "linux",
+		GOARCH:      "amd64",
+		HTTPClient:  srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("Run pi over existing bundle failed: %v", err)
+	}
+	if resPi.Path != filepath.Join(piDir, "pi") {
+		t.Fatalf("pi path = %q", resPi.Path)
+	}
+	if _, err := os.Stat(filepath.Join(piDir, "stale.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale.txt removed, got err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(piDir, "package.json")); err != nil {
+		t.Fatalf("expected package.json present, got err=%v", err)
 	}
 }
 
