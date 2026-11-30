@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DevCTL Coordinator</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="header-inner">
+        <a class="brand" href="/">
+          <span>DevCTL</span>
+          <span class="badge">coordinator</span>
+        </a>
+        <nav class="nav" aria-label="Primary">
+          <a class="nav-link is-active" href="/">Overview</a>
+          <a class="nav-link" href="/artifacts">Artifacts</a>
+        </nav>
+      </div>
+    </header>
+
+    <main class="container">
+      <section class="hero">
+        <h1>DevCTL Coordinator</h1>
+        <p class="lead">
+          Neutral coordination service and read-only R2 artifact gateway for DevCTL.
+        </p>
+        <div class="actions">
+          <a class="btn btn-primary" href="/artifacts">Browse Artifacts</a>
+          <a class="btn" href="#endpoints">Endpoints</a>
+        </div>
+      </section>
+
+      <section class="section" aria-labelledby="modules-heading">
+        <h2 id="modules-heading" class="section-title">Services</h2>
+        <div class="grid-2">
+          <article class="card">
+            <div class="card-head">
+              <h3 class="card-title">Proxy Coordinator</h3>
+              <span class="badge mono">/v1/*</span>
+            </div>
+            <p class="card-desc">
+              Ephemeral session coordination and phone confirmation for encrypted node handoff, backed by Durable Objects.
+            </p>
+            <div class="card-meta mono">Confirm page: /p</div>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <h3 class="card-title">Artifact Gateway</h3>
+              <span class="badge mono">/artifacts</span>
+            </div>
+            <p class="card-desc">
+              Read-only binary artifact distribution backed by Cloudflare R2 with Range resume and ETag caching.
+            </p>
+            <div class="card-meta">
+              <a href="/artifacts">Open artifact index</a>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section id="endpoints" class="section" aria-labelledby="endpoints-heading">
+        <h2 id="endpoints-heading" class="section-title">HTTP Endpoints</h2>
+        <div class="panel">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Method</th>
+                <th>Path</th>
+                <th>Description</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code class="mono">GET</code></td>
+                <td><a class="mono" href="/artifacts">/artifacts</a></td>
+                <td>Artifact index (HTML in browsers, JSON for API clients)</td>
+              </tr>
+              <tr>
+                <td><code class="mono">GET</code></td>
+                <td><code class="mono">/artifacts/:name</code></td>
+                <td>Version and file listing for a single artifact</td>
+              </tr>
+              <tr>
+                <td><code class="mono">GET / HEAD</code></td>
+                <td><code class="mono">/artifacts/:name/:version/:file</code></td>
+                <td>Read-only streaming download with Range &amp; ETag</td>
+              </tr>
+              <tr>
+                <td><code class="mono">GET</code></td>
+                <td><a class="mono" href="/p">/p</a></td>
+                <td>Receiver pairing confirmation page</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="code-bar">
+          <pre id="curl-sample" class="mono">curl -s /artifacts</pre>
+          <button id="copy-curl" class="btn btn-sm" type="button">Copy</button>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <span>DevCTL Coordinator</span>
+        <span class="mono">Read-only R2 Artifact Gateway</span>
+      </div>
+    </footer>
+
+    <script type="module" src="/home.js"></script>
+  </body>
+</html>

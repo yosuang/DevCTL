@@ -1,3 +1,4 @@
+import { handleArtifacts, WEB_CSP } from "./artifacts";
 import { finishConfirm, pageStatus } from "./bind";
 import { decodeB64Url, encodeHex, originFromUrl, sha256 } from "./bytes";
 import { admit, sourceKey } from "./gate";
@@ -248,6 +249,11 @@ async function handleSocket(request: Request, env: Env): Promise<Response> {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/artifacts" || url.pathname.startsWith("/artifacts/")) {
+      const response = await handleArtifacts(request, url, env.ARTIFACTS, env.ASSETS);
+      logResult(routeName(url.pathname), response.status);
+      return response;
+    }
     const upgrade = request.headers.get("Upgrade");
     if (
       request.method === "GET" &&
@@ -262,6 +268,21 @@ export default {
       const response = errorResponse("bad_request", protocol.http.method_not_allowed);
       logResult(routeName(url.pathname), response.status, "bad_request");
       return response;
+    }
+    if (
+      (request.method === "GET" || request.method === "HEAD") &&
+      (url.pathname === "/" || url.pathname === "/index.html")
+    ) {
+      const assetRes = await env.ASSETS.fetch(request);
+      const headers = new Headers(assetRes.headers);
+      headers.set("content-security-policy", WEB_CSP);
+      headers.set("x-content-type-options", "nosniff");
+      headers.set("x-frame-options", "DENY");
+      headers.set("referrer-policy", "no-referrer");
+      return new Response(request.method === "HEAD" ? null : assetRes.body, {
+        status: assetRes.status,
+        headers,
+      });
     }
     if (request.method === "GET") {
       return env.ASSETS.fetch(request);
