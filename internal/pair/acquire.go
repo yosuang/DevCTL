@@ -8,10 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"time"
-
-	"golang.org/x/term"
 )
 
 // AcquireOptions configures an interactive QR pairing session that receives a
@@ -72,7 +69,7 @@ func Acquire(ctx context.Context, opts AcquireOptions) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	qrText, err := RenderTerminalQR(qrURL, isTerminalWriter(out))
+	qrText, err := RenderTerminalQR(qrURL)
 	if err != nil {
 		return nil, err
 	}
@@ -152,14 +149,6 @@ func receivePayload(ctx context.Context, coord *coordinator, rec *receiverSessio
 		case <-timer.C:
 		}
 	}
-}
-
-func isTerminalWriter(w io.Writer) bool {
-	f, ok := w.(*os.File)
-	if !ok {
-		return false
-	}
-	return term.IsTerminal(int(f.Fd()))
 }
 
 func writeSessionPrompt(out io.Writer, qrText, qrURL, fingerprint string, expiresAt int64) {

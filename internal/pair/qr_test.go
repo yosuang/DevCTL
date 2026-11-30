@@ -8,33 +8,28 @@ import (
 func TestRenderTerminalQR(t *testing.T) {
 	url := "https://devctl.yujian.dev/p#sc=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&k=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
 
-	plain, err := RenderTerminalQR(url, false)
+	rendered, err := RenderTerminalQR(url)
 	if err != nil {
-		t.Fatalf("RenderTerminalQR plain: %v", err)
+		t.Fatalf("RenderTerminalQR: %v", err)
 	}
-	if strings.Contains(plain, "\x1b[") {
-		t.Fatal("plain QR should not include ANSI escape sequences")
+	if strings.Contains(rendered, "\x1b[") {
+		t.Fatal("rendered QR should not include ANSI escape sequences")
 	}
-	if !strings.ContainsAny(plain, "▀▄█") {
+	if !strings.ContainsAny(rendered, "▀▄█") {
 		t.Fatal("QR missing half-block characters")
 	}
-	lines := strings.Split(strings.TrimSuffix(plain, "\n"), "\n")
-	if len(lines) < 10 || len(lines) > 35 {
+	lines := strings.Split(strings.TrimSuffix(rendered, "\n"), "\n")
+	if len(lines) < 10 || len(lines) > 25 {
 		t.Fatalf("unexpected compact QR row count: %d", len(lines))
 	}
-
-	ansi, err := RenderTerminalQR(url, true)
-	if err != nil {
-		t.Fatalf("RenderTerminalQR ansi: %v", err)
-	}
-	if !strings.Contains(ansi, "\x1b[97;40m") || !strings.Contains(ansi, "\x1b[0m") {
-		t.Fatal("ansi QR missing explicit color escapes")
+	if strings.Trim(lines[0], " ") != "" || strings.Trim(lines[len(lines)-1], " ") != "" {
+		t.Fatal("expected space-only quiet-zone borders")
 	}
 
-	if _, err := RenderTerminalQR("   ", false); err == nil {
+	if _, err := RenderTerminalQR("   "); err == nil {
 		t.Fatal("expected error for empty QR content")
 	}
-	if _, err := RenderTerminalQR(strings.Repeat("a", maxQRContentBytes+1), false); err == nil {
+	if _, err := RenderTerminalQR(strings.Repeat("a", maxQRContentBytes+1)); err == nil {
 		t.Fatal("expected error for oversized QR content")
 	}
 }
