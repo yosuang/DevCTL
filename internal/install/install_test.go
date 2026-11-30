@@ -10,10 +10,12 @@ import (
 	"devctl/internal/artifact"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -173,6 +175,78 @@ func TestRunInstallMihomoAndPi(t *testing.T) {
 		Tool:        "curl",
 	}); err == nil {
 		t.Fatal("expected unsupported tool error")
+	}
+}
+
+func TestRunInstallResumesViaOptionBCache(t *testing.T) {
+	bin := gzipBytes(t, []byte(strings.Repeat("mihomo-resumed-", 20)))
+	sum := sha256Hex(bin)
+
+	var attempts int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/artifacts/mihomo":
+			_ = json.NewEncoder(w).Encode(artifact.Detail{
+				Name:   "mihomo",
+				Source: "manifest",
+				Latest: "v1.19.34",
+				Versions: []artifact.Version{{
+					Version: "v1.19.34",
+					Files: []artifact.File{{
+						Name:        "mihomo-linux-amd64.gz",
+						OS:          "linux",
+						Arch:        "amd64",
+						Size:        int64(len(bin)),
+						DownloadURL: "/artifacts/mihomo/v1.19.34/mihomo-linux-amd64.gz",
+						SHA256:      sum,
+					}},
+				}},
+			})
+		case "/artifacts/mihomo/v1.19.34/mihomo-linux-amd64.gz":
+			attempts++
+			if attempts == 1 {
+				w.Header().Set("Content-Length", strconv.Itoa(len(bin)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(bin[:30])
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						_ = conn.Close()
+					}
+				}
+				return
+			}
+			if r.Header.Get("Range") != "bytes=30-" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 30-%d/%d", len(bin)-1, len(bin)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(bin)-30))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(bin[30:])
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfgDir := t.TempDir()
+	res, err := Run(t.Context(), Options{
+		Coordinator: srv.URL,
+		ConfigDir:   cfgDir,
+		Tool:        "mihomo",
+		GOOS:        "linux",
+		GOARCH:      "amd64",
+		HTTPClient:  srv.Client(),
+	})
+	if err != nil || res.SHA256 != sum || attempts != 2 {
+		t.Fatalf("install resume = (%+v, attempts=%d, err=%v)", res, attempts, err)
+	}
+	cacheEntries, err := os.ReadDir(filepath.Join(cfgDir, "cache", "downloads"))
+	if err != nil || len(cacheEntries) != 0 {
+		t.Fatalf("expected empty download cache after completion, got %v, err=%v", cacheEntries, err)
 	}
 }
 
