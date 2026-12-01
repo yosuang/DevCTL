@@ -12,21 +12,36 @@ const NONCE_BYTES = 12;
 const ENVELOPE_NAME = "devctl-pair-v1";
 const AEAD_NAME = "aes-256-gcm";
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const LOW_TIME_MS = 60_000;
 
 export type PagePost = (path: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
 
+export type StatusTone = "info" | "success" | "warning" | "error";
+
+export interface AttrSink {
+  setAttribute?(name: string, value: string): void;
+}
+
+export interface HiddenBox {
+  hidden: boolean;
+}
+
 export interface TextSink {
   textContent: string | null;
+  setAttribute?(name: string, value: string): void;
 }
 
 export interface PayloadField {
   value: string;
+  disabled?: boolean;
   addEventListener(type: string, listener: () => void): void;
 }
 
 export interface ActionButton {
   disabled: boolean;
+  hidden?: boolean;
   textContent?: string | null;
+  setAttribute?(name: string, value: string): void;
   addEventListener(type: string, listener: () => void): void;
 }
 
@@ -105,9 +120,21 @@ export interface PageMount {
   scan: ActionButton | null;
   submit: ActionButton;
   camera: VideoBox | null;
+  scannerBox?: HiddenBox | null;
+  scanLabel?: TextSink | null;
+  clear?: ActionButton | null;
+  sessionBar?: HiddenBox | null;
+  countdownPill?: AttrSink | null;
+  card?: AttrSink | null;
   post: PagePost;
   clearHash?: () => void;
   onSettle?: (done: Promise<void>) => void;
+}
+
+function setAttr(node: AttrSink | null | undefined, name: string, value: string): void {
+  if (node && typeof node.setAttribute === "function") {
+    node.setAttribute(name, value);
+  }
 }
 
 function utf8(value: string): Uint8Array {
@@ -268,7 +295,12 @@ function stopVideoStream(video: VideoBox | null): void {
   if ("hidden" in video) video.hidden = true;
 }
 
-function createCameraScanner(video: VideoBox, onText: (text: string) => void, onError: (msg: string) => void): () => void {
+function createCameraScanner(
+  video: VideoBox,
+  onText: (text: string) => void,
+  onError: (msg: string) => void,
+  onStateChange?: (scanning: boolean) => void,
+): () => void {
   let timerId = 0;
   let active = false;
 
@@ -280,12 +312,14 @@ function createCameraScanner(video: VideoBox, onText: (text: string) => void, on
       timerId = 0;
     }
     stopVideoStream(video);
+    onStateChange?.(false);
   };
 
   const start = async (): Promise<void> => {
     const detector = codeDetector();
     const decode = qrFn();
     if (!detector && !decode) {
+      stop();
       onError("QR scanning is not supported in this browser; paste the configuration instead.");
       return;
     }
@@ -297,12 +331,14 @@ function createCameraScanner(video: VideoBox, onText: (text: string) => void, on
       };
     }).navigator?.mediaDevices;
     if (!media?.getUserMedia) {
+      stop();
       onError("Camera access is unavailable; paste the configuration instead.");
       return;
     }
     try {
       video.srcObject = await media.getUserMedia({ video: { facingMode: "environment" }, audio: false });
       if ("hidden" in video) video.hidden = false;
+      onStateChange?.(true);
       await video.play();
     } catch {
       stop();
@@ -368,12 +404,31 @@ function createCameraScanner(video: VideoBox, onText: (text: string) => void, on
 }
 
 export async function mount(input: PageMount): Promise<void> {
+  const setStatus = (text: string, tone: StatusTone): void => {
+    input.status.textContent = text;
+    setAttr(input.status, "data-tone", tone);
+  };
+
+  const setScanUi = (scanning: boolean): void => {
+    if (input.scannerBox) input.scannerBox.hidden = !scanning;
+    if (!scanning && input.camera && "hidden" in input.camera) input.camera.hidden = true;
+    setAttr(input.scan, "aria-pressed", scanning ? "true" : "false");
+    if (input.scanLabel) input.scanLabel.textContent = scanning ? "Stop scan" : "Scan QR";
+  };
+
   input.submit.disabled = true;
   if (input.scan) input.scan.disabled = true;
+  if ("disabled" in input.payload) input.payload.disabled = true;
+  if (input.clear) input.clear.hidden = true;
+  if (input.sessionBar) input.sessionBar.hidden = true;
+  setScanUi(false);
+  setAttr(input.card, "data-state", "loading");
+  setStatus("Connecting to session...", "info");
 
   let params = sessionParamsFromHash(input.hash);
   if (!params) {
-    input.status.textContent = "Open this page from the terminal QR code.";
+    setAttr(input.card, "data-state", "invalid");
+    setStatus("Open this page from the terminal QR code.", "warning");
     return;
   }
 
@@ -385,25 +440,38 @@ export async function mount(input: PageMount): Promise<void> {
     params.scBytes.fill(0);
     params.keyBytes.fill(0);
     params = null;
-    input.status.textContent = typeof preview.error === "string" ? preview.error : "session_not_found";
+    setAttr(input.card, "data-state", "error");
+    setStatus(typeof preview.error === "string" ? preview.error : "session_not_found", "error");
     return;
   }
 
   input.fingerprint.textContent = preview.fingerprint;
+  if (input.sessionBar) input.sessionBar.hidden = false;
   if (preview.state !== "active") {
     params.scBytes.fill(0);
     params.keyBytes.fill(0);
     params = null;
-    input.status.textContent =
-      preview.state === "submitted" ? "Configuration was already submitted." : String(preview.state ?? "expired");
+    const submitted = preview.state === "submitted";
+    setAttr(input.card, "data-state", submitted ? "sent" : "expired");
+    setAttr(input.countdownPill, "data-urgency", submitted ? "done" : "expired");
+    setStatus(
+      submitted ? "Configuration was already submitted." : String(preview.state ?? "expired"),
+      submitted ? "success" : "error",
+    );
     return;
   }
 
   let finished = false;
   const remainingInitial = typeof preview.remaining_ms === "number" ? preview.remaining_ms : 300_000;
   const deadline = Date.now() + Math.max(0, remainingInitial);
+  const updateUrgency = (ms: number): void => {
+    setAttr(input.countdownPill, "data-urgency", ms <= LOW_TIME_MS ? "low" : "normal");
+  };
   input.countdown.textContent = formatCountdown(remainingInitial);
-  input.status.textContent = "Paste a node URI or Mihomo YAML, or scan a QR code.";
+  updateUrgency(remainingInitial);
+  if ("disabled" in input.payload) input.payload.disabled = false;
+  setAttr(input.card, "data-state", "active");
+  setStatus("Paste a node URI or Mihomo YAML, or scan a QR code.", "info");
   if (input.scan && input.camera) input.scan.disabled = false;
 
   let countdownId = 0;
@@ -411,12 +479,15 @@ export async function mount(input: PageMount): Promise<void> {
   const clear = (globalThis as { clearInterval?: (id: number) => void }).clearInterval;
   const wipeSecrets = (): void => {
     input.payload.value = "";
+    if ("disabled" in input.payload) input.payload.disabled = true;
+    if (input.clear) input.clear.hidden = true;
     if (params) {
       params.scBytes.fill(0);
       params.keyBytes.fill(0);
       params = null;
     }
     stopVideoStream(input.camera);
+    setScanUi(false);
     if (countdownId) {
       clear?.(countdownId);
       countdownId = 0;
@@ -433,7 +504,11 @@ export async function mount(input: PageMount): Promise<void> {
       if (left <= 0) {
         finished = true;
         wipeSecrets();
-        input.status.textContent = "Session expired. Restart devctl proxy start on your computer.";
+        setAttr(input.card, "data-state", "expired");
+        setAttr(input.countdownPill, "data-urgency", "expired");
+        setStatus("Session expired. Restart devctl proxy start on your computer.", "error");
+      } else {
+        updateUrgency(left);
       }
     }, 1000);
   }
@@ -441,9 +516,12 @@ export async function mount(input: PageMount): Promise<void> {
   const updateSubmitEnabled = (): void => {
     if (finished || !params) {
       input.submit.disabled = true;
+      if (input.clear) input.clear.hidden = true;
       return;
     }
-    input.submit.disabled = input.payload.value.trim().length === 0;
+    const hasText = input.payload.value.trim().length > 0;
+    input.submit.disabled = !hasText;
+    if (input.clear) input.clear.hidden = input.payload.value.length === 0;
   };
 
   const settle = (done: Promise<void>): void => {
@@ -456,7 +534,9 @@ export async function mount(input: PageMount): Promise<void> {
     if (!text) return;
     input.submit.disabled = true;
     if (input.scan) input.scan.disabled = true;
-    input.status.textContent = "Encrypting and sending...";
+    if (input.clear) input.clear.hidden = true;
+    setAttr(input.card, "data-state", "submitting");
+    setStatus("Encrypting and sending...", "info");
     try {
       const envelope = await sealPayload(params, text);
       const res = await input.post(SESSION_SUBMIT, {
@@ -465,11 +545,14 @@ export async function mount(input: PageMount): Promise<void> {
         envelope,
       });
       if (typeof res.error === "string" || res.state !== "submitted") {
-        input.status.textContent = typeof res.error === "string" ? res.error : "bad_request";
+        setStatus(typeof res.error === "string" ? res.error : "bad_request", "error");
         if (res.error === "expired" || res.error === "consumed" || res.error === "conflict") {
           finished = true;
           wipeSecrets();
+          setAttr(input.card, "data-state", "expired");
+          setAttr(input.countdownPill, "data-urgency", "expired");
         } else {
+          setAttr(input.card, "data-state", "active");
           updateSubmitEnabled();
           if (input.scan && input.camera) input.scan.disabled = false;
         }
@@ -478,15 +561,25 @@ export async function mount(input: PageMount): Promise<void> {
       finished = true;
       wipeSecrets();
       input.clearHash?.();
-      input.status.textContent = "Sent securely. You can close this page.";
+      setAttr(input.card, "data-state", "sent");
+      setAttr(input.countdownPill, "data-urgency", "done");
+      setStatus("Sent securely. You can close this page.", "success");
     } catch {
-      input.status.textContent = "Failed to encrypt or send configuration.";
+      setAttr(input.card, "data-state", "active");
+      setStatus("Failed to encrypt or send configuration.", "error");
       updateSubmitEnabled();
       if (input.scan && input.camera) input.scan.disabled = false;
     }
   };
 
   input.payload.addEventListener("input", updateSubmitEnabled);
+  if (input.clear) {
+    input.clear.addEventListener("click", () => {
+      if (finished || !params) return;
+      input.payload.value = "";
+      updateSubmitEnabled();
+    });
+  }
   input.submit.addEventListener("click", () => {
     settle(runSubmit());
   });
@@ -497,16 +590,31 @@ export async function mount(input: PageMount): Promise<void> {
       (decodedText) => {
         input.payload.value = decodedText;
         updateSubmitEnabled();
-        input.status.textContent = "QR scanned. Review and tap Send.";
+        setStatus("QR scanned. Review and tap Send.", "success");
       },
       (msg) => {
-        input.status.textContent = msg;
+        setStatus(msg, "warning");
       },
+      setScanUi,
     );
     input.scan.addEventListener("click", () => {
       if (!finished) toggleScan();
     });
   }
+}
+
+function asAttrSink(node: unknown): AttrSink | null {
+  if (!node || typeof node !== "object") return null;
+  const sink = node as { setAttribute?: unknown };
+  if (typeof sink.setAttribute !== "function") return null;
+  return sink as AttrSink;
+}
+
+function asHiddenBox(node: unknown): HiddenBox | null {
+  if (!node || typeof node !== "object" || !("hidden" in node)) return null;
+  const box = node as { hidden?: unknown };
+  if (typeof box.hidden !== "boolean") return null;
+  return box as HiddenBox;
 }
 
 function asText(node: unknown): TextSink | null {
@@ -587,6 +695,12 @@ function boot(): void {
     scan: asButton(doc.getElementById("scan")),
     submit,
     camera: asVideo(doc.getElementById("camera")),
+    scannerBox: asHiddenBox(doc.getElementById("scanner-box")),
+    scanLabel: asText(doc.getElementById("scan-label")),
+    clear: asButton(doc.getElementById("clear")),
+    sessionBar: asHiddenBox(doc.getElementById("session-bar")),
+    countdownPill: asAttrSink(doc.getElementById("countdown-pill")),
+    card: asAttrSink(doc.getElementById("card")),
     post: postJson,
     clearHash: () => {
       host.history?.replaceState?.(null, "", host.location?.pathname ?? "/p");

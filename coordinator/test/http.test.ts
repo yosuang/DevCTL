@@ -201,6 +201,8 @@ it("GET /p enforces CSP, no-store, and Permissions-Policy headers", async () => 
   expect(pageSource).toContain('src="/jsQR.js"');
   expect(pageSource).toContain('src="/page.js"');
   expect(pageSource).not.toContain("<style");
+  expect(pageSource).not.toContain("style=");
+  expect(pageSource).not.toContain("javascript:");
 
   const response = await SELF.fetch(`${ORIGIN}/p`);
   expect(response.status).toBe(200);
