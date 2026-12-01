@@ -7,9 +7,7 @@
   },
   "scripts": {
     "test": "vitest run",
-    "typecheck": "wrangler types && tsc --noEmit -p tsconfig.json && tsc --noEmit -p test/tsconfig.json",
-    "manifests:generate": "node scripts/manifests.mjs",
-    "manifests:upload": "node scripts/manifests.mjs --upload"
+    "typecheck": "wrangler types && tsc --noEmit -p tsconfig.json && tsc --noEmit -p test/tsconfig.json"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.8.1",
