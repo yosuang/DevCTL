@@ -218,8 +218,12 @@ it("serves landing page and artifacts HTML via content negotiation with strict C
   expect(homeRes.headers.get("x-frame-options")).toBe("DENY");
   expect(homeRes.headers.get("x-content-type-options")).toBe("nosniff");
   const homeHtml = await homeRes.text();
-  expect(homeHtml).toContain("DevCTL Coordinator");
+  expect(homeHtml).toContain("DevCTL");
+  expect(homeHtml).not.toContain("DevCTL Coordinator");
+  expect(homeHtml).toContain("/install.sh");
   expect(homeHtml).toContain('href="/artifacts"');
+  expect(homeScriptSource).toContain("/install.sh");
+  expect(homeScriptSource).toContain("/install.ps1");
 
   const listHtmlRes = await SELF.fetch(`${ORIGIN}/artifacts`, {
     headers: { accept: "text/html,application/xhtml+xml" },
