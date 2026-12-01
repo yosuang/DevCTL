@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<defs>
+  <linearGradient id="skirt" x1="512" y1="730" x2="512" y2="884" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#334155"/>
+    <stop offset="100%" stop-color="#1E293B"/>
+  </linearGradient>
+  <linearGradient id="deck" x1="220" y1="548" x2="800" y2="768" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#F8FAFC"/>
+    <stop offset="55%" stop-color="#E2E8F0"/>
+    <stop offset="100%" stop-color="#CBD5E1"/>
+  </linearGradient>
+  <linearGradient id="collar" x1="320" y1="608" x2="552" y2="704" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#334155"/>
+    <stop offset="100%" stop-color="#64748B"/>
+  </linearGradient>
+  <linearGradient id="btn" x1="712.2" y1="612.0" x2="751.8" y2="672.0" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#60A5FA"/>
+    <stop offset="100%" stop-color="#1D4ED8"/>
+  </linearGradient>
+  <linearGradient id="shaft" x1="505.2" y1="501.4" x2="434.8" y2="486.6" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#94A3B8"/>
+    <stop offset="32%" stop-color="#F8FAFC"/>
+    <stop offset="68%" stop-color="#CBD5E1"/>
+    <stop offset="100%" stop-color="#475569"/>
+  </linearGradient>
+  <linearGradient id="neck" x1="436.0" y1="656.0" x2="504.0" y2="332.0" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#000000" stop-opacity="0"/>
+    <stop offset="45%" stop-color="#000000" stop-opacity="0.18"/>
+    <stop offset="100%" stop-color="#000000" stop-opacity="0.58"/>
+  </linearGradient>
+  <radialGradient id="ball" cx="450.0" cy="222.3" r="259.4" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#FFA375"/>
+    <stop offset="46%" stop-color="#F94B27"/>
+    <stop offset="100%" stop-color="#B91C1C"/>
+  </radialGradient>
+</defs>
+<path d="M135.4 736.2V852.2Q135.4 884.0 184.0 884.0L840.0 884.0Q888.6 884.0 888.6 852.2V736.2Z" fill="url(#skirt)"/>
+<path d="M268.0 548.0L756.0 548.0Q812.0 548.0 834.4 599.3L880.8 705.7Q908.0 768.0 840.0 768.0L184.0 768.0Q116.0 768.0 143.2 705.7L189.6 599.3Q212.0 548.0 268.0 548.0Z" fill="url(#deck)" stroke="#94A3B8" stroke-opacity="0.48" stroke-width="5"/>
+<path d="M135.4 736.2Q135.4 768.0 184.0 768.0L840.0 768.0Q888.6 768.0 888.6 736.2" fill="none" stroke="#FFFFFF" stroke-opacity="0.9" stroke-width="7" stroke-linecap="round"/>
+<ellipse cx="436" cy="656" rx="144" ry="48" fill="url(#collar)"/>
+<ellipse cx="436" cy="656" rx="106" ry="34" fill="#0F172A"/>
+<circle cx="220" cy="822" r="22" fill="#22C55E" fill-opacity="0.22"/>
+<circle cx="220" cy="822" r="13" fill="#22C55E"/>
+<ellipse cx="732.0" cy="662.0" rx="76.0" ry="35.0" fill="#090D16"/>
+<path d="M666.0 642.0V660.0A66.0 30.0 0 0 0 798.0 660.0V642.0Z" fill="#1E3A8A"/>
+<ellipse cx="732.0" cy="642.0" rx="66.0" ry="30.0" fill="url(#btn)"/>
+<ellipse cx="720.1" cy="633.6" rx="27.7" ry="6.6" fill="#FFFFFF" fill-opacity="0.28"/>
+<line x1="436.0" y1="656.0" x2="504.0" y2="332.0" stroke="url(#shaft)" stroke-width="72.0" stroke-linecap="round"/>
+<line x1="436.0" y1="656.0" x2="504.0" y2="332.0" stroke="url(#neck)" stroke-width="72.0" stroke-linecap="round"/>
+<circle cx="512.0" cy="290.0" r="188.0" fill="url(#ball)"/>
+<ellipse cx="451.8" cy="220.4" rx="60.2" ry="35.7" transform="rotate(-28 451.8 220.4)" fill="#FFFFFF" fill-opacity="0.46"/>
+</svg>

@@ -579,17 +579,10 @@ pre,
 
 /* Landing page */
 .brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 2px 6px;
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 600;
-  border-radius: 5px;
-  background: var(--badge-bg);
-  color: var(--text);
-  border: 1px solid var(--border);
+  width: 22px;
+  height: 22px;
+  display: block;
+  flex-shrink: 0;
 }
 
 .landing-main {

@@ -156,10 +156,10 @@ body {
 }
 
 .brand-mark {
-  width: 8px;
-  height: 8px;
-  border-radius: 999px;
-  background: var(--text);
+  width: 20px;
+  height: 20px;
+  display: block;
+  flex-shrink: 0;
 }
 
 .e2e-badge {
