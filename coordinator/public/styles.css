@@ -576,3 +576,145 @@ pre,
     padding: 9px 10px;
   }
 }
+
+/* Landing page */
+.brand-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 6px;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  border-radius: 5px;
+  background: var(--badge-bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+
+.landing-main {
+  min-height: calc(100vh - 57px);
+  min-height: calc(100dvh - 57px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding-top: 24px;
+  padding-bottom: 12vh;
+}
+
+.landing-hero {
+  width: 100%;
+  max-width: 680px;
+  text-align: center;
+  padding: 0;
+}
+
+.landing-hero h1 {
+  margin: 0 0 10px;
+  font-size: 36px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.03em;
+}
+
+.landing-hero .lead {
+  margin: 0 auto 28px;
+  max-width: 560px;
+  font-size: 16px;
+}
+
+.install-box {
+  width: 100%;
+  max-width: 680px;
+  margin: 0 auto;
+  text-align: left;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.install-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-muted);
+}
+
+.install-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.install-tab {
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.install-tab:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+
+.install-tab.is-active {
+  color: var(--accent-fg);
+  background: var(--accent-bg);
+  border-color: var(--accent-bg);
+}
+
+.install-body {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+  background: var(--code-bg);
+}
+
+.install-prompt {
+  color: var(--text-muted);
+  font-size: 13.5px;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.install-cmd {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 13.5px;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+@media (max-width: 640px) {
+  .landing-main {
+    padding-bottom: 8vh;
+  }
+
+  .landing-hero h1 {
+    font-size: 28px;
+  }
+
+  .install-body {
+    flex-wrap: wrap;
+    padding: 12px;
+  }
+
+  .install-cmd {
+    flex-basis: calc(100% - 28px);
+  }
+}
