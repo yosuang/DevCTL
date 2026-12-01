@@ -5,7 +5,7 @@
   "compatibility_date": "2026-11-13",
   "upload_source_maps": true,
   "routes": [
-    { "pattern": "devctl.yujian.dev", "custom_domain": true }
+    { "pattern": "devctl.yosuang.dev", "custom_domain": true }
   ],
   "observability": {
     "enabled": true,

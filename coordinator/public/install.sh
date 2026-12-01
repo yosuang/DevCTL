@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-DEFAULT_COORDINATOR="https://devctl.yujian.dev"
+DEFAULT_COORDINATOR="https://devctl.yosuang.dev"
 COORDINATOR="${DEVCTL_COORDINATOR:-$DEFAULT_COORDINATOR}"
 INSTALL_DIR="${DEVCTL_INSTALL_DIR:-}"
 

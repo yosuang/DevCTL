@@ -6,7 +6,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$DefaultCoordinator = 'https://devctl.yujian.dev'
+$DefaultCoordinator = 'https://devctl.yosuang.dev'
 if ([string]::IsNullOrWhiteSpace($Coordinator)) {
     $Coordinator = $DefaultCoordinator
 }
