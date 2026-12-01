@@ -1,14 +1,17 @@
 import { SELF } from "cloudflare:test";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { decodeB64Url, encodeB64Url, encodeHex, sha256, utf8 } from "../src/bytes";
 import {
   mount,
   sealPayload,
   sessionParamsFromHash,
   type ActionButton,
+  type AttrSink,
+  type HiddenBox,
   type PagePost,
   type PayloadField,
   type TextSink,
+  type VideoBox,
 } from "../src/page";
 import pageSource from "../src/page.ts?raw";
 import servedSource from "../public/page.js?raw";
@@ -16,14 +19,32 @@ import qrSource from "../public/jsQR.js?raw";
 import { protocol } from "../src/protocol";
 import { ORIGIN, SHARE_URI, dumpSession, openSession, post, receiver } from "./support";
 
-function textSink(): TextSink {
-  return { textContent: "" };
+function textSink(): TextSink & { attrs: Record<string, string> } {
+  const attrs: Record<string, string> = {};
+  return {
+    textContent: "",
+    attrs,
+    setAttribute(name: string, value: string) {
+      attrs[name] = value;
+    },
+  };
+}
+
+function attrSink(): AttrSink & { attrs: Record<string, string> } {
+  const attrs: Record<string, string> = {};
+  return {
+    attrs,
+    setAttribute(name: string, value: string) {
+      attrs[name] = value;
+    },
+  };
 }
 
 function field(): PayloadField & { emit(): void } {
   let listener: (() => void) | null = null;
   return {
     value: "",
+    disabled: false,
     addEventListener(_type: string, fn: () => void) {
       listener = fn;
     },
@@ -33,10 +54,16 @@ function field(): PayloadField & { emit(): void } {
   };
 }
 
-function button(): ActionButton & { emit(): void } {
+function button(): ActionButton & { attrs: Record<string, string>; emit(): void } {
   let listener: (() => void) | null = null;
+  const attrs: Record<string, string> = {};
   return {
     disabled: true,
+    hidden: false,
+    attrs,
+    setAttribute(name: string, value: string) {
+      attrs[name] = value;
+    },
     addEventListener(_type: string, fn: () => void) {
       listener = fn;
     },
@@ -161,4 +188,146 @@ it("parses #sc and #k fragment and encrypts locally for submit", async () => {
   expect(css.status).toBe(200);
   const decoder = await SELF.fetch(`${ORIGIN}/jsQR.js`);
   expect(decoder.status).toBe(200);
+});
+
+it("keeps camera hidden on permission denial, toggles scanner UI, and supports clear button", async () => {
+  const cssRes = await SELF.fetch(`${ORIGIN}/p.css`);
+  expect(cssRes.status).toBe(200);
+  const servedCss = await cssRes.text();
+  expect(servedCss).toMatch(/\[hidden\]\s*\{[^}]*display:\s*none/s);
+
+  const who = await receiver();
+  const session = await openSession("pagecam", who);
+  const keyB64 = encodeB64Url(session.key);
+  const hash = `#${protocol.qr.session_fragment_parameter}=${session.capability}&${protocol.qr.key_fragment_parameter}=${keyB64}`;
+
+  const fingerprintSink = textSink();
+  const countdownSink = textSink();
+  const statusSink = textSink();
+  const scanLabelSink = textSink();
+  const payloadField = field();
+  const scanBtn = button();
+  const clearBtn = button();
+  const submitBtn = button();
+  const scannerBox: HiddenBox = { hidden: false };
+  const sessionBar: HiddenBox = { hidden: true };
+  const countdownPill = attrSink();
+  const card = attrSink();
+  const video: VideoBox = {
+    srcObject: null,
+    hidden: false,
+    readyState: 0,
+    videoWidth: 0,
+    videoHeight: 0,
+    async play() {},
+  };
+
+  let settled = Promise.resolve();
+  const transport: PagePost = async (path, body) => {
+    const res = await post(path, body);
+    return res.json;
+  };
+
+  let allowCamera = false;
+  let stoppedTracks = 0;
+  const fakeStream = {
+    getTracks() {
+      return [
+        {
+          stop() {
+            stoppedTracks += 1;
+          },
+        },
+      ];
+    },
+  };
+
+  vi.stubGlobal("jsQR", () => null);
+  vi.stubGlobal("navigator", {
+    mediaDevices: {
+      async getUserMedia() {
+        if (!allowCamera) throw new Error("NotAllowedError");
+        return fakeStream;
+      },
+    },
+  });
+
+  try {
+    await mount({
+      hash,
+      fingerprint: fingerprintSink,
+      countdown: countdownSink,
+      status: statusSink,
+      payload: payloadField,
+      scan: scanBtn,
+      scanLabel: scanLabelSink,
+      clear: clearBtn,
+      submit: submitBtn,
+      camera: video,
+      scannerBox,
+      sessionBar,
+      countdownPill,
+      card,
+      post: transport,
+      onSettle: (done) => {
+        settled = done;
+      },
+    });
+
+    expect(card.attrs["data-state"]).toBe("active");
+    expect(sessionBar.hidden).toBe(false);
+    expect(scannerBox.hidden).toBe(true);
+    expect(video.hidden).toBe(true);
+    expect(clearBtn.hidden).toBe(true);
+    expect(scanBtn.disabled).toBe(false);
+    expect(scanBtn.attrs["aria-pressed"]).toBe("false");
+
+    // 1. Permission denied keeps camera and scannerBox hidden.
+    scanBtn.emit();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(video.hidden).toBe(true);
+    expect(scannerBox.hidden).toBe(true);
+    expect(scanBtn.attrs["aria-pressed"]).toBe("false");
+    expect(scanLabelSink.textContent).toBe("Scan QR");
+    expect(statusSink.textContent).toContain("Camera permission was denied");
+    expect(statusSink.attrs["data-tone"]).toBe("warning");
+
+    // 2. Permission granted reveals scannerBox and toggles cleanly to stop.
+    allowCamera = true;
+    scanBtn.emit();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(video.hidden).toBe(false);
+    expect(scannerBox.hidden).toBe(false);
+    expect(scanBtn.attrs["aria-pressed"]).toBe("true");
+    expect(scanLabelSink.textContent).toBe("Stop scan");
+
+    scanBtn.emit();
+    expect(stoppedTracks).toBe(1);
+    expect(video.hidden).toBe(true);
+    expect(scannerBox.hidden).toBe(true);
+    expect(scanBtn.attrs["aria-pressed"]).toBe("false");
+    expect(scanLabelSink.textContent).toBe("Scan QR");
+
+    // 3. Typing enables clear & submit; clicking clear resets both.
+    payloadField.value = SHARE_URI;
+    payloadField.emit();
+    expect(clearBtn.hidden).toBe(false);
+    expect(submitBtn.disabled).toBe(false);
+
+    clearBtn.emit();
+    expect(payloadField.value).toBe("");
+    expect(clearBtn.hidden).toBe(true);
+    expect(submitBtn.disabled).toBe(true);
+
+    // 4. Submit cleanly so intervals and secrets are cleared.
+    payloadField.value = SHARE_URI;
+    payloadField.emit();
+    submitBtn.emit();
+    await settled;
+    expect(card.attrs["data-state"]).toBe("sent");
+    expect(statusSink.attrs["data-tone"]).toBe("success");
+    expect(countdownPill.attrs["data-urgency"]).toBe("done");
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
