@@ -57,7 +57,7 @@ it("rejects non-GET/HEAD methods on /install.sh and /install.ps1 with 405", asyn
 
 it("install scripts target devctl artifact gateway only and advise devctl update when already installed", () => {
   for (const script of [installShSource, installPs1Source]) {
-    expect(script).toContain("https://devctl.yujian.dev");
+    expect(script).toContain("https://devctl.yosuang.dev");
     expect(script).toContain("/artifacts/devctl?format=json");
     expect(script).toContain("manifest");
     expect(script).toContain("devctl update");

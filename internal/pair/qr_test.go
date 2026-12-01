@@ -6,7 +6,7 @@ import (
 )
 
 func TestRenderTerminalQR(t *testing.T) {
-	url := "https://devctl.yujian.dev/p#sc=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&k=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+	url := "https://devctl.yosuang.dev/p#sc=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&k=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
 
 	rendered, err := RenderTerminalQR(url)
 	if err != nil {
