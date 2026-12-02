@@ -255,10 +255,27 @@ func parseHysteria2URI(raw string) (Node, error) {
 		"password": yamlString(password),
 	}
 	query := parsed.Query()
-	for key, vals := range query {
+	seen := make(map[string]struct{}, len(query))
+	for rawKey, vals := range query {
+		key := strings.ToLower(rawKey)
+		switch key {
+		case "allowinsecure":
+			key = "insecure"
+		case "upmbps":
+			key = "up"
+		case "downmbps":
+			key = "down"
+		case "sni", "obfs", "obfs-password", "pinsha256", "insecure", "alpn", "up", "down", "mport", "security", "ech":
+		default:
+			continue
+		}
 		if len(vals) != 1 {
 			return Node{}, local("uri_invalid", "hysteria2 query parameter is duplicated")
 		}
+		if _, dup := seen[key]; dup {
+			return Node{}, local("uri_invalid", "hysteria2 query parameter is duplicated")
+		}
+		seen[key] = struct{}{}
 		val := vals[0]
 		switch key {
 		case "sni":
@@ -267,22 +284,24 @@ func parseHysteria2URI(raw string) (Node, error) {
 			}
 			fields["sni"] = yamlString(val)
 		case "obfs":
-			if val != "salamander" {
+			switch strings.ToLower(strings.TrimSpace(val)) {
+			case "", "none":
+			case "salamander":
+				fields["obfs"] = yamlString("salamander")
+			default:
 				return Node{}, local("uri_unsupported", "hysteria2 obfs type is not supported")
 			}
-			fields["obfs"] = yamlString("salamander")
 		case "obfs-password":
-			if val == "" {
-				return Node{}, local("uri_invalid", "hysteria2 obfs-password is empty")
+			if val != "" {
+				fields["obfs-password"] = yamlString(val)
 			}
-			fields["obfs-password"] = yamlString(val)
-		case "pinSHA256":
+		case "pinsha256":
 			fp, fpErr := certificateFingerprint(val)
 			if fpErr != nil {
 				return Node{}, local("uri_invalid", "hysteria2 pinSHA256 is invalid")
 			}
 			fields["fingerprint"] = yamlString(fp)
-		case "insecure", "allowInsecure":
+		case "insecure":
 			b, bErr := parseURIBool(val)
 			if bErr != nil {
 				return Node{}, local("uri_invalid", "hysteria2 insecure flag is invalid")
@@ -292,11 +311,11 @@ func parseHysteria2URI(raw string) (Node, error) {
 			if parts := splitNonEmptyCSV(val); len(parts) > 0 {
 				fields["alpn"] = toYAMLStrings(parts)
 			}
-		case "up", "upmbps":
+		case "up":
 			if val != "" {
 				fields["up"] = yamlString(val)
 			}
-		case "down", "downmbps":
+		case "down":
 			if val != "" {
 				fields["down"] = yamlString(val)
 			}
@@ -304,10 +323,18 @@ func parseHysteria2URI(raw string) (Node, error) {
 			if val != "" {
 				fields["ports"] = yamlString(val)
 			}
+		case "security":
+			switch strings.ToLower(strings.TrimSpace(val)) {
+			case "", "tls":
+			default:
+				return Node{}, local("uri_unsupported", "hysteria2 security mode is not supported")
+			}
 		case "ech":
-			return Node{}, local("uri_unsupported", "hysteria2 ech parameter is not supported")
-		default:
-			return Node{}, local("uri_unsupported", "hysteria2 query parameter is not supported")
+			switch strings.ToLower(strings.TrimSpace(val)) {
+			case "", "0", "false":
+			default:
+				return Node{}, local("uri_unsupported", "hysteria2 ech parameter is not supported")
+			}
 		}
 	}
 	if _, hasObfsPwd := fields["obfs-password"]; hasObfsPwd && fields["obfs"] == nil {

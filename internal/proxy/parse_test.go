@@ -28,6 +28,103 @@ func TestParseHysteria2URI(t *testing.T) {
 	}
 }
 
+func TestParseHysteria2URI3xUIAndQueryNormalization(t *testing.T) {
+	raw3xUI := "hysteria2://example-pass@192.0.2.1:29115?alpn=h3&obfs=salamander&obfs-password=example-obfs&security=tls&sni=example.invalid&fp=chrome&fastopen=1&type=udp#Hysteria2-devctl"
+	nodes, err := ParseNodeInput([]byte(raw3xUI))
+	if err != nil {
+		t.Fatalf("ParseNodeInput 3x-UI: %v", err)
+	}
+	if len(nodes) != 1 {
+		t.Fatalf("expected 1 node, got %d", len(nodes))
+	}
+	n := nodes[0]
+	if n.Type != "hysteria2" || n.Name != "Hysteria2-devctl" {
+		t.Fatalf("unexpected node metadata: %+v", n)
+	}
+	if n.Fields["type"] != yamlString("hysteria2") ||
+		n.Fields["sni"] != yamlString("example.invalid") ||
+		n.Fields["obfs"] != yamlString("salamander") ||
+		n.Fields["obfs-password"] != yamlString("example-obfs") {
+		t.Fatalf("unexpected fields: %v", n.Fields)
+	}
+	alpn, ok := n.Fields["alpn"].([]yamlString)
+	if !ok || len(alpn) != 1 || alpn[0] != yamlString("h3") {
+		t.Fatalf("unexpected alpn: %v", n.Fields["alpn"])
+	}
+	for _, disallowed := range []string{"security", "tls", "fp", "fastopen"} {
+		if _, exists := n.Fields[disallowed]; exists {
+			t.Fatalf("unexpected leaked query key %q in fields: %v", disallowed, n.Fields)
+		}
+	}
+
+	validPin := strings.Repeat("a1", 32)
+	rawCaseVariants := "hysteria2://example-pass@192.0.2.1:443?SNI=Mixed.Example&pinsha256=" + validPin + "&AllowInsecure=true&Security=TLS&ECH=false&OBFS=none#Normalized"
+	nodes, err = ParseNodeInput([]byte(rawCaseVariants))
+	if err != nil {
+		t.Fatalf("ParseNodeInput case variants: %v", err)
+	}
+	n = nodes[0]
+	if n.Fields["sni"] != yamlString("Mixed.Example") ||
+		n.Fields["fingerprint"] != yamlString(validPin) ||
+		n.Fields["skip-cert-verify"] != true {
+		t.Fatalf("unexpected normalized fields: %v", n.Fields)
+	}
+	if _, exists := n.Fields["obfs"]; exists {
+		t.Fatalf("expected obfs=none to omit obfs field, got %v", n.Fields)
+	}
+
+	rawEmptyObfs := "hysteria2://example-pass@192.0.2.1:443?obfs=&obfs-password=&ech=0#NoObfs"
+	nodes, err = ParseNodeInput([]byte(rawEmptyObfs))
+	if err != nil {
+		t.Fatalf("ParseNodeInput empty obfs: %v", err)
+	}
+	n = nodes[0]
+	for _, k := range []string{"obfs", "obfs-password"} {
+		if _, exists := n.Fields[k]; exists {
+			t.Fatalf("expected %q omitted for empty obfs, got %v", k, n.Fields)
+		}
+	}
+}
+
+func TestParseHysteria2URIRejectsInvalidSecurityAndDuplicates(t *testing.T) {
+	validPin := strings.Repeat("b2", 32)
+	cases := []struct {
+		name       string
+		query      string
+		wantPrefix string
+	}{
+		{name: "security_none", query: "security=none", wantPrefix: "uri_unsupported:"},
+		{name: "security_reality", query: "security=reality", wantPrefix: "uri_unsupported:"},
+		{name: "lowercase_invalid_pin", query: "pinsha256=not-a-pin", wantPrefix: "uri_invalid:"},
+		{name: "duplicate_case_sni", query: "sni=a.example&SNI=b.example", wantPrefix: "uri_invalid:"},
+		{name: "duplicate_insecure_alias", query: "insecure=0&allowInsecure=1", wantPrefix: "uri_invalid:"},
+		{name: "duplicate_up_alias", query: "up=10&upmbps=20", wantPrefix: "uri_invalid:"},
+		{name: "duplicate_down_alias", query: "down=10&downmbps=20", wantPrefix: "uri_invalid:"},
+		{name: "duplicate_pin_case", query: "pinSHA256=" + validPin + "&pinsha256=" + validPin, wantPrefix: "uri_invalid:"},
+		{name: "salamander_empty_password", query: "obfs=salamander&obfs-password=", wantPrefix: "uri_invalid:"},
+		{name: "obfs_none_with_password", query: "obfs=none&obfs-password=example-obfs-secret", wantPrefix: "uri_invalid:"},
+		{name: "unsupported_obfs", query: "obfs=gecko&obfs-password=example-obfs-secret", wantPrefix: "uri_unsupported:"},
+		{name: "ech_enabled", query: "ech=1", wantPrefix: "uri_unsupported:"},
+		{name: "ech_string", query: "ech=abc", wantPrefix: "uri_unsupported:"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := "hysteria2://super-secret-password@192.0.2.1:443?" + tc.query + "#Edge"
+			_, err := ParseNodeInput([]byte(raw))
+			if err == nil {
+				t.Fatalf("expected error for %q, got nil", tc.query)
+			}
+			if !strings.HasPrefix(err.Error(), tc.wantPrefix) {
+				t.Fatalf("expected error prefix %q, got %v", tc.wantPrefix, err)
+			}
+			if strings.Contains(err.Error(), "super-secret-password") || strings.Contains(err.Error(), "example-obfs-secret") {
+				t.Fatalf("error leaked secret: %v", err)
+			}
+		})
+	}
+}
+
 func TestParseVLESSTLSRealityWSAndGRPC(t *testing.T) {
 	reality := "vless://11111111-1111-1111-1111-111111111111@203.0.113.2:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.example.com&fp=chrome&pbk=PUBKEY123&sid=deadbeef&type=tcp#Reality"
 	ws := "vless://22222222-2222-2222-2222-222222222222@203.0.113.3:443?security=tls&sni=ws.example.com&type=ws&host=ws.example.com&path=%2Fws#VLESS-WS"
