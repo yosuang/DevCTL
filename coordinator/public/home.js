@@ -1,4 +1,4 @@
-const DEFAULT_ORIGIN = "https://devctl.yujian.dev";
+const DEFAULT_ORIGIN = "https://devctl.yosuang.dev";
 const rawOrigin = window.location.origin;
 const origin =
   rawOrigin.startsWith("https://") || rawOrigin.startsWith("http://")
