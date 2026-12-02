@@ -53,3 +53,7 @@ func executableMode(mode os.FileMode) bool {
 func caseFoldPaths() bool {
 	return false
 }
+
+func removeDirTree(dir string) error {
+	return os.RemoveAll(dir)
+}

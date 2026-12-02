@@ -50,24 +50,24 @@ func TestRealCoreObservation(t *testing.T) {
 
 	dir := t.TempDir()
 	keep(t, dir)
-	persistDir := mihomoPersistDir(dir)
-	if err := os.MkdirAll(persistDir, 0o700); err != nil {
+	cfgDir := mihomoConfigDir(dir)
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	tmpl := []byte("mode: rule\nlog-level: info\n")
-	if err := os.WriteFile(filepath.Join(persistDir, "config.template.yaml"), tmpl, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.template.yaml"), tmpl, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	first := observeSession(t, dir, core, work, upstreamPort, pin, origin, uri)
-	cfgBytes := readFile(t, filepath.Join(persistDir, "config.yaml"))
-	stopOwned(t, dir, persistDir, cfgBytes, first.pid, first.addr)
+	cfgBytes := readFile(t, filepath.Join(cfgDir, "config.yaml"))
+	stopOwned(t, dir, cfgDir, cfgBytes, first.pid, first.addr)
 
 	second := observeSession(t, dir, core, work, upstreamPort, pin, origin, uri)
 	if second.pid == first.pid || processAlive(first.pid) {
 		t.Fatalf("recovery pid %d", second.pid)
 	}
-	stopOwned(t, dir, persistDir, cfgBytes, second.pid, second.addr)
+	stopOwned(t, dir, cfgDir, cfgBytes, second.pid, second.addr)
 	t.Logf(
 		"forwarded through %s then %s; pids %d and %d; upstream %d",
 		first.addr, second.addr, first.pid, second.pid, upstreamPID,

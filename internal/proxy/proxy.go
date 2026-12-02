@@ -125,8 +125,8 @@ func Start(ctx context.Context, opts StartOptions) error {
 		return nil
 	}
 
-	persistDir := mihomoPersistDir(configDir)
-	persistedYAML, err := loadOrCreatePersistedConfig(ctx, persistDir, coord, configDir, opts.Direct, in, out, opts.HTTPClient, opts.AcquireFunc)
+	mihomoCfgDir := mihomoConfigDir(configDir)
+	persistedYAML, err := loadOrCreatePersistedConfig(ctx, mihomoCfgDir, coord, configDir, opts.Direct, in, out, opts.HTTPClient, opts.AcquireFunc)
 	if err != nil {
 		return err
 	}
@@ -164,7 +164,7 @@ func Start(ctx context.Context, opts StartOptions) error {
 	}
 	defer zero(runtimeYAML)
 
-	err = launch(sigCtx, rtDir, persistDir, exe, port, wantTUN, runtimeYAML)
+	err = launch(sigCtx, rtDir, mihomoCfgDir, exe, port, wantTUN, runtimeYAML)
 	if err != nil {
 		if !processAliveIn(rtDir) {
 			_ = removeRuntime(configDir, rtDir)
@@ -180,7 +180,7 @@ func Start(ctx context.Context, opts StartOptions) error {
 				return err
 			}
 			defer zero(fallbackYAML)
-			if lErr := launch(sigCtx, rtDir, persistDir, exe, port, false, fallbackYAML); lErr == nil {
+			if lErr := launch(sigCtx, rtDir, mihomoCfgDir, exe, port, false, fallbackYAML); lErr == nil {
 				writeStartSummary(out, port, false, true, exe)
 				return nil
 			}
@@ -239,7 +239,7 @@ func Status(_ context.Context, configDir string, out io.Writer) error {
 }
 
 // Stop terminates the running Mihomo core and removes ephemeral runtime files
-// while keeping the persisted configuration and rule files under <ConfigDir>/persist/mihomo.
+// while keeping the persisted configuration and rule files under <ConfigDir>/persist/mihomo/config.
 func Stop(ctx context.Context, configDir string, out io.Writer) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -281,30 +281,30 @@ func resolveCoreExecutable(ctx context.Context, corePath, coord, configDir strin
 
 func loadOrCreatePersistedConfig(
 	ctx context.Context,
-	persistDir, coord, configDir string,
+	mihomoCfgDir, coord, configDir string,
 	direct bool,
 	in io.Reader,
 	out io.Writer,
 	httpClient *http.Client,
 	acquireFn func(context.Context, pair.AcquireOptions) ([]byte, error),
 ) ([]byte, error) {
-	persistedCfgPath := filepath.Join(persistDir, "config.yaml")
+	persistedCfgPath := filepath.Join(mihomoCfgDir, "config.yaml")
 	if !direct {
 		if body, err := os.ReadFile(persistedCfgPath); err == nil && len(body) > 0 {
 			return body, nil
 		}
 	}
 
-	if err := prepareDir(persistDir); err != nil {
+	if err := prepareDir(mihomoCfgDir); err != nil {
 		return nil, err
 	}
-	templatePath := filepath.Join(persistDir, "config.template.yaml")
+	templatePath := filepath.Join(mihomoCfgDir, "config.template.yaml")
 	if info, err := os.Stat(templatePath); err != nil || info.IsDir() {
 		if _, dlErr := install.DownloadData(ctx, install.DataOptions{
 			Coordinator: coord,
 			ConfigDir:   configDir,
 			Artifact:    mihomoConfigArtifact,
-			DestDir:     persistDir,
+			DestDir:     mihomoCfgDir,
 			Out:         out,
 			HTTPClient:  httpClient,
 		}); dlErr != nil {

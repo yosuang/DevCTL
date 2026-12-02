@@ -150,6 +150,16 @@ func TestStartListensStatusAndStopKeepsPersist(t *testing.T) {
 		t.Fatalf("adopt failed: err=%v runs=%d out=%q", err, readRuns(t), out2)
 	}
 
+	if got, want := activeRuntimeDir(dir), filepath.Join(mihomoPersistDir(dir), "runtime"); got != want {
+		t.Fatalf("activeRuntimeDir = %q, want %q", got, want)
+	}
+	if got, want := mihomoConfigDir(dir), filepath.Join(mihomoPersistDir(dir), "config"); got != want {
+		t.Fatalf("mihomoConfigDir = %q, want %q", got, want)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "proxy")); !os.IsNotExist(statErr) {
+		t.Fatalf("unexpected legacy proxy dir: %v", statErr)
+	}
+
 	stopOut, err := callStop(t, dir)
 	if err != nil || strings.TrimSpace(stopOut) != "stopped" {
 		t.Fatalf("Stop: %v out=%q", err, stopOut)
@@ -157,7 +167,7 @@ func TestStartListensStatusAndStopKeepsPersist(t *testing.T) {
 	if _, statErr := os.Stat(activeRuntimeDir(dir)); !os.IsNotExist(statErr) {
 		t.Fatal("runtime dir should be deleted after Stop")
 	}
-	if _, statErr := os.Stat(filepath.Join(mihomoPersistDir(dir), "config.yaml")); statErr != nil {
+	if _, statErr := os.Stat(filepath.Join(mihomoConfigDir(dir), "config.yaml")); statErr != nil {
 		t.Fatalf("persist config.yaml should be kept after Stop: %v", statErr)
 	}
 }
@@ -314,10 +324,10 @@ func TestStartDownloadsMihomoCfgAndUsesAcquireFunc(t *testing.T) {
 	}
 	defer func() { _, _ = callStop(t, dir) }()
 
-	if _, err := os.Stat(filepath.Join(mihomoPersistDir(dir), "config.template.yaml")); err != nil {
+	if _, err := os.Stat(filepath.Join(mihomoConfigDir(dir), "config.template.yaml")); err != nil {
 		t.Fatalf("config.template.yaml missing: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(mihomoPersistDir(dir), "config.yaml")); err != nil {
+	if _, err := os.Stat(filepath.Join(mihomoConfigDir(dir), "config.yaml")); err != nil {
 		t.Fatalf("persisted config.yaml missing: %v", err)
 	}
 	if !strings.Contains(out, "listening 127.0.0.1:") {
@@ -327,15 +337,15 @@ func TestStartDownloadsMihomoCfgAndUsesAcquireFunc(t *testing.T) {
 
 func writeTestTemplateAndNode(t *testing.T, configDir string) {
 	t.Helper()
-	persist := mihomoPersistDir(configDir)
-	if err := os.MkdirAll(persist, 0o700); err != nil {
+	cfgDir := mihomoConfigDir(configDir)
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	tmpl := "mode: rule\nlog-level: info\nrules:\n  - MATCH,PROXY\n"
-	if err := os.WriteFile(filepath.Join(persist, "config.template.yaml"), []byte(tmpl), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.template.yaml"), []byte(tmpl), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(persist, "config.yaml"), []byte(tmpl+"proxies:\n  - name: n1\n    type: hysteria2\n    server: 192.0.2.1\n    port: 443\n    password: "+exampleAuth+"\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - n1\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.yaml"), []byte(tmpl+"proxies:\n  - name: n1\n    type: hysteria2\n    server: 192.0.2.1\n    port: 443\n    password: "+exampleAuth+"\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - n1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -415,7 +425,7 @@ func assertChildContract(t *testing.T, report coreReport, port int) {
 	if len(report.Args) != 5 || !samePath(report.Args[0], corePath) || report.Args[1] != "-d" || report.Args[3] != "-f" {
 		t.Fatalf("unexpected args: %v (corePath=%s)", report.Args, corePath)
 	}
-	if !strings.HasSuffix(report.Args[4], "config.yaml") || !strings.Contains(report.Args[2], filepath.Join("persist", "mihomo")) {
+	if !strings.HasSuffix(report.Args[4], filepath.Join("runtime", "config.yaml")) || !strings.Contains(report.Args[2], filepath.Join("persist", "mihomo", "config")) {
 		t.Fatalf("unexpected argv paths: %v", report.Args)
 	}
 	for _, arg := range report.Args {
