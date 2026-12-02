@@ -60,14 +60,16 @@ func TestRealCoreObservation(t *testing.T) {
 	}
 
 	first := observeSession(t, dir, core, work, upstreamPort, pin, origin, uri)
-	cfgBytes := readFile(t, filepath.Join(cfgDir, "config.yaml"))
-	stopOwned(t, dir, cfgDir, cfgBytes, first.pid, first.addr)
+	if _, statErr := os.Stat(filepath.Join(cfgDir, "config.yaml")); !os.IsNotExist(statErr) {
+		t.Fatalf("node config.yaml should not be persisted: %v", statErr)
+	}
+	stopOwned(t, dir, cfgDir, tmpl, first.pid, first.addr)
 
 	second := observeSession(t, dir, core, work, upstreamPort, pin, origin, uri)
 	if second.pid == first.pid || processAlive(first.pid) {
 		t.Fatalf("recovery pid %d", second.pid)
 	}
-	stopOwned(t, dir, cfgDir, cfgBytes, second.pid, second.addr)
+	stopOwned(t, dir, cfgDir, tmpl, second.pid, second.addr)
 	t.Logf(
 		"forwarded through %s then %s; pids %d and %d; upstream %d",
 		first.addr, second.addr, first.pid, second.pid, upstreamPID,
@@ -126,7 +128,7 @@ func stopOwned(t *testing.T, dir, persistDir string, cfgBytes []byte, pid int, a
 	if _, statErr := os.Stat(activeRuntimeDir(dir)); !os.IsNotExist(statErr) {
 		t.Fatal("runtime remains")
 	}
-	assertSameBytes(t, filepath.Join(persistDir, "config.yaml"), cfgBytes)
+	assertSameBytes(t, filepath.Join(persistDir, "config.template.yaml"), cfgBytes)
 }
 
 func realCorePath(t *testing.T) string {

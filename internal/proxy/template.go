@@ -86,12 +86,12 @@ func MergeTemplate(templateYAML []byte, nodes []Node) ([]byte, error) {
 }
 
 // PrepareRuntimeConfig produces an ephemeral runtime Mihomo YAML config from the
-// persisted config with loopback safety overrides, dynamic mixed-port, and TUN state.
-func PrepareRuntimeConfig(persistedYAML []byte, port int, enableTUN bool) ([]byte, error) {
+// merged base config with loopback safety overrides, dynamic mixed-port, and TUN state.
+func PrepareRuntimeConfig(baseYAML []byte, port int, enableTUN bool) ([]byte, error) {
 	if port < 1 || port > 65535 {
 		return nil, errNotListening
 	}
-	root, err := decodeRootMapping(persistedYAML)
+	root, err := decodeRootMapping(baseYAML)
 	if err != nil {
 		return nil, err
 	}

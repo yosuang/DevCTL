@@ -104,8 +104,8 @@ func TestProxyRunUsesRootHookAndStopCleansRuntimeOnly(t *testing.T) {
 	if err := os.MkdirAll(persistCfgDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	persistCfg := filepath.Join(persistCfgDir, "config.yaml")
-	if err := os.WriteFile(persistCfg, []byte("mode: rule\n"), 0o600); err != nil {
+	persistTmpl := filepath.Join(persistCfgDir, "config.template.yaml")
+	if err := os.WriteFile(persistTmpl, []byte("mode: rule\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -148,7 +148,7 @@ func TestProxyRunUsesRootHookAndStopCleansRuntimeOnly(t *testing.T) {
 	if _, statErr := os.Stat(runtimeDir); !os.IsNotExist(statErr) {
 		t.Fatal("runtime remains")
 	}
-	if _, statErr := os.Stat(persistCfg); statErr != nil {
-		t.Fatal("persist config.yaml should remain after stop")
+	if _, statErr := os.Stat(persistTmpl); statErr != nil {
+		t.Fatal("config.template.yaml should remain after stop")
 	}
 }

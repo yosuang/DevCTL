@@ -17,7 +17,7 @@ func TestDeadCoreStaysDownUntilStart(t *testing.T) {
 	dir := t.TempDir()
 	keep(t, dir)
 	useCore(t, "listen")
-	writeTestTemplateAndNode(t, dir)
+	writeTestTemplate(t, dir)
 
 	if _, err := callStartOpts(t, StartOptions{ConfigDir: dir, CorePath: corePath, Direct: true, In: strings.NewReader(exampleURI), TUN: TUNOff}); err != nil {
 		t.Fatal(err)
@@ -37,7 +37,7 @@ func TestDeadCoreStaysDownUntilStart(t *testing.T) {
 	if readRuns(t) != 1 || processAlive(pid) {
 		t.Fatal("restarted")
 	}
-	if _, err := callStartOpts(t, StartOptions{ConfigDir: dir, CorePath: corePath, TUN: TUNOff}); err != nil || readRuns(t) != 2 {
+	if _, err := callStartOpts(t, StartOptions{ConfigDir: dir, CorePath: corePath, Direct: true, In: strings.NewReader(exampleURI), TUN: TUNOff}); err != nil || readRuns(t) != 2 {
 		t.Fatalf("restart %v runs %d", err, readRuns(t))
 	}
 }
@@ -46,7 +46,7 @@ func TestCancelDuringWaitStopsCore(t *testing.T) {
 	dir := t.TempDir()
 	keep(t, dir)
 	useCore(t, "delay")
-	writeTestTemplateAndNode(t, dir)
+	writeTestTemplate(t, dir)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -56,6 +56,8 @@ func TestCancelDuringWaitStopsCore(t *testing.T) {
 		done <- Start(ctx, StartOptions{
 			ConfigDir: dir,
 			CorePath:  corePath,
+			Direct:    true,
+			In:        strings.NewReader(exampleURI),
 			TUN:       TUNOff,
 			Out:       &buf,
 		})

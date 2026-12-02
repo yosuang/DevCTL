@@ -198,11 +198,13 @@ func TestTerminateWaitsForHandleReleaseBeforeRemoveAll(t *testing.T) {
 	for i := range 5 {
 		dir := t.TempDir()
 		keep(t, dir)
-		writeTestTemplateAndNode(t, dir)
+		writeTestTemplate(t, dir)
 
 		if _, err := callStartOpts(t, StartOptions{
 			ConfigDir: dir,
 			CorePath:  corePath,
+			Direct:    true,
+			In:        strings.NewReader(exampleURI),
 			TUN:       TUNOff,
 		}); err != nil {
 			t.Fatalf("cycle %d Start: %v", i, err)
