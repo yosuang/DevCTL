@@ -41,7 +41,8 @@ func TestParseHysteria2URI3xUIAndQueryNormalization(t *testing.T) {
 	if n.Type != "hysteria2" || n.Name != "Hysteria2-devctl" {
 		t.Fatalf("unexpected node metadata: %+v", n)
 	}
-	if n.Fields["sni"] != yamlString("example.invalid") ||
+	if n.Fields["type"] != yamlString("hysteria2") ||
+		n.Fields["sni"] != yamlString("example.invalid") ||
 		n.Fields["obfs"] != yamlString("salamander") ||
 		n.Fields["obfs-password"] != yamlString("example-obfs") {
 		t.Fatalf("unexpected fields: %v", n.Fields)
@@ -50,7 +51,7 @@ func TestParseHysteria2URI3xUIAndQueryNormalization(t *testing.T) {
 	if !ok || len(alpn) != 1 || alpn[0] != yamlString("h3") {
 		t.Fatalf("unexpected alpn: %v", n.Fields["alpn"])
 	}
-	for _, disallowed := range []string{"security", "tls", "fp", "fastopen", "type"} {
+	for _, disallowed := range []string{"security", "tls", "fp", "fastopen"} {
 		if _, exists := n.Fields[disallowed]; exists {
 			t.Fatalf("unexpected leaked query key %q in fields: %v", disallowed, n.Fields)
 		}
