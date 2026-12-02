@@ -18,6 +18,7 @@ const (
 	defaultMixPort = 7890
 	portScanWindow = 50
 	runtimeDirName = "runtime"
+	configDirName  = "config"
 	stateFileName  = "state.json"
 	mihomoPersist  = "mihomo"
 )
@@ -32,18 +33,22 @@ type runtimeState struct {
 }
 
 func activeRuntimeDir(configDir string) string {
-	return filepath.Join(configDir, "proxy", runtimeDirName)
+	return filepath.Join(mihomoPersistDir(configDir), runtimeDirName)
 }
 
 func mihomoPersistDir(configDir string) string {
 	return filepath.Join(configDir, "persist", mihomoPersist)
 }
 
+func mihomoConfigDir(configDir string) string {
+	return filepath.Join(mihomoPersistDir(configDir), configDirName)
+}
+
 func launch(ctx context.Context, runtimeDir, workDir, exe string, port int, enableTUN bool, body []byte) error {
-	if err := prepareDir(runtimeDir); err != nil {
+	if err := prepareDir(workDir); err != nil {
 		return err
 	}
-	if err := prepareDir(workDir); err != nil {
+	if err := prepareDir(runtimeDir); err != nil {
 		return err
 	}
 	configPath := filepath.Join(runtimeDir, "config.yaml")
@@ -86,11 +91,11 @@ func launch(ctx context.Context, runtimeDir, workDir, exe string, port int, enab
 		return local("core_missing", "executable cannot be run")
 	}
 	_ = stdin.Close()
+	_ = logFile.Close()
 	pid := cmd.Process.Pid
 	if err := writePrivate(filepath.Join(runtimeDir, "pid"), []byte(strconv.Itoa(pid)+"\n")); err != nil {
 		_ = terminate(context.Background(), pid)
 		_ = cmd.Wait()
-		_ = logFile.Close()
 		return err
 	}
 	stateRaw, err := json.Marshal(runtimeState{
@@ -104,17 +109,16 @@ func launch(ctx context.Context, runtimeDir, workDir, exe string, port int, enab
 	if err == nil {
 		_ = writePrivate(filepath.Join(runtimeDir, stateFileName), append(stateRaw, '\n'))
 	}
-	if err := waitListen(ctx, cmd, addr, logFile); err != nil {
+	if err := waitListen(ctx, cmd, addr); err != nil {
 		return err
 	}
 	return nil
 }
 
-func waitListen(ctx context.Context, cmd *exec.Cmd, addr string, logFile *os.File) error {
+func waitListen(ctx context.Context, cmd *exec.Cmd, addr string) error {
 	exited := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
-		_ = logFile.Close()
 		close(exited)
 	}()
 	deadline := time.NewTimer(listenTimeout)
@@ -192,7 +196,7 @@ func removeIfRuntime(dir string) error {
 	if filepath.Base(dir) != runtimeDirName {
 		return errProcessMatch
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	if err := removeDirTree(dir); err != nil {
 		return local("copy_incomplete", "file protection could not be applied")
 	}
 	return nil
@@ -334,7 +338,7 @@ func writePrivate(path string, data []byte) error {
 }
 
 func insideRuntime(configDir, dir string) bool {
-	root, err := filepath.Abs(filepath.Join(configDir, "proxy"))
+	root, err := filepath.Abs(mihomoPersistDir(configDir))
 	if err != nil {
 		return false
 	}
@@ -353,7 +357,7 @@ func removeRuntime(configDir, dir string) error {
 	if !insideRuntime(configDir, dir) {
 		return errProcessMatch
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	if err := removeDirTree(dir); err != nil {
 		return local("copy_incomplete", "file protection could not be applied")
 	}
 	return nil

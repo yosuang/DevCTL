@@ -74,9 +74,10 @@ func local(code, text string) error {
 	return &codeError{code: code, text: text}
 }
 
-// Start prepares Mihomo binary + persistent config/template (downloading apps or
+// Start prepares Mihomo binary + template/rule data (downloading apps or
 // mihomo-cfg data or running interactive QR acquire as needed) and starts the
-// background proxy process with loopback safety and adaptive TUN.
+// background proxy process with an ephemeral runtime config, loopback safety,
+// and adaptive TUN.
 func Start(ctx context.Context, opts StartOptions) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -125,12 +126,12 @@ func Start(ctx context.Context, opts StartOptions) error {
 		return nil
 	}
 
-	persistDir := mihomoPersistDir(configDir)
-	persistedYAML, err := loadOrCreatePersistedConfig(ctx, persistDir, coord, configDir, opts.Direct, in, out, opts.HTTPClient, opts.AcquireFunc)
+	mihomoCfgDir := mihomoConfigDir(configDir)
+	mergedYAML, err := buildMergedConfig(ctx, mihomoCfgDir, coord, configDir, opts.Direct, in, out, opts.HTTPClient, opts.AcquireFunc)
 	if err != nil {
 		return err
 	}
-	defer zero(persistedYAML)
+	defer zero(mergedYAML)
 
 	hasPriv := tunPrivilegeCheck(exe)
 	var wantTUN bool
@@ -158,13 +159,13 @@ func Start(ctx context.Context, opts StartOptions) error {
 	sigCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt)
 	defer stopSig()
 
-	runtimeYAML, err := PrepareRuntimeConfig(persistedYAML, port, wantTUN)
+	runtimeYAML, err := PrepareRuntimeConfig(mergedYAML, port, wantTUN)
 	if err != nil {
 		return err
 	}
 	defer zero(runtimeYAML)
 
-	err = launch(sigCtx, rtDir, persistDir, exe, port, wantTUN, runtimeYAML)
+	err = launch(sigCtx, rtDir, mihomoCfgDir, exe, port, wantTUN, runtimeYAML)
 	if err != nil {
 		if !processAliveIn(rtDir) {
 			_ = removeRuntime(configDir, rtDir)
@@ -175,12 +176,12 @@ func Start(ctx context.Context, opts StartOptions) error {
 			if pErr != nil {
 				return err
 			}
-			fallbackYAML, fErr := PrepareRuntimeConfig(persistedYAML, port, false)
+			fallbackYAML, fErr := PrepareRuntimeConfig(mergedYAML, port, false)
 			if fErr != nil {
 				return err
 			}
 			defer zero(fallbackYAML)
-			if lErr := launch(sigCtx, rtDir, persistDir, exe, port, false, fallbackYAML); lErr == nil {
+			if lErr := launch(sigCtx, rtDir, mihomoCfgDir, exe, port, false, fallbackYAML); lErr == nil {
 				writeStartSummary(out, port, false, true, exe)
 				return nil
 			}
@@ -239,7 +240,8 @@ func Status(_ context.Context, configDir string, out io.Writer) error {
 }
 
 // Stop terminates the running Mihomo core and removes ephemeral runtime files
-// while keeping the persisted configuration and rule files under <ConfigDir>/persist/mihomo.
+// (including the runtime node config) while keeping template and rule files
+// under <ConfigDir>/persist/mihomo/config.
 func Stop(ctx context.Context, configDir string, out io.Writer) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -279,32 +281,25 @@ func resolveCoreExecutable(ctx context.Context, corePath, coord, configDir strin
 	return executable(appPath)
 }
 
-func loadOrCreatePersistedConfig(
+func buildMergedConfig(
 	ctx context.Context,
-	persistDir, coord, configDir string,
+	mihomoCfgDir, coord, configDir string,
 	direct bool,
 	in io.Reader,
 	out io.Writer,
 	httpClient *http.Client,
 	acquireFn func(context.Context, pair.AcquireOptions) ([]byte, error),
 ) ([]byte, error) {
-	persistedCfgPath := filepath.Join(persistDir, "config.yaml")
-	if !direct {
-		if body, err := os.ReadFile(persistedCfgPath); err == nil && len(body) > 0 {
-			return body, nil
-		}
-	}
-
-	if err := prepareDir(persistDir); err != nil {
+	if err := prepareDir(mihomoCfgDir); err != nil {
 		return nil, err
 	}
-	templatePath := filepath.Join(persistDir, "config.template.yaml")
+	templatePath := filepath.Join(mihomoCfgDir, "config.template.yaml")
 	if info, err := os.Stat(templatePath); err != nil || info.IsDir() {
 		if _, dlErr := install.DownloadData(ctx, install.DataOptions{
 			Coordinator: coord,
 			ConfigDir:   configDir,
 			Artifact:    mihomoConfigArtifact,
-			DestDir:     persistDir,
+			DestDir:     mihomoCfgDir,
 			Out:         out,
 			HTTPClient:  httpClient,
 		}); dlErr != nil {
@@ -338,15 +333,7 @@ func loadOrCreatePersistedConfig(
 	if err != nil {
 		return nil, err
 	}
-	merged, err := MergeTemplate(templateYAML, nodes)
-	if err != nil {
-		return nil, err
-	}
-	if err := writePrivate(persistedCfgPath, merged); err != nil {
-		zero(merged)
-		return nil, err
-	}
-	return merged, nil
+	return MergeTemplate(templateYAML, nodes)
 }
 
 func readDirectInput(in io.Reader, out io.Writer) ([]byte, error) {
