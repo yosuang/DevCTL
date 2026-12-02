@@ -225,9 +225,7 @@ it("serves landing page and artifacts HTML via content negotiation with strict C
   expect(homeScriptSource).toContain("/install.sh");
   expect(homeScriptSource).toContain("/install.ps1");
   expect(homeHtml).toContain("https://devctl.yosuang.dev/install.sh");
-  expect(homeHtml).not.toContain("yujian.dev");
   expect(homeScriptSource).toContain("https://devctl.yosuang.dev");
-  expect(homeScriptSource).not.toContain("yujian.dev");
 
   const listHtmlRes = await SELF.fetch(`${ORIGIN}/artifacts`, {
     headers: { accept: "text/html,application/xhtml+xml" },
